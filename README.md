@@ -42,6 +42,8 @@ uv run uvicorn server.app:app --host 127.0.0.1 --port 7300
 
 Open <http://localhost:7300> in Chrome, click **Start**, allow the microphone. Then just talk.
 
+- Use real Google Chrome. Claude's in-app browser pane blocks the microphone, so Start shows "Permission denied" there.
+- No microphone handy? Type a request in the box under the mute button. It goes straight to the backend.
 - **Mute:** the big button, or tap **Right Option** anywhere. Tap again to unmute. While muted, the microphone track is switched off in the browser, so no audio leaves the Mac.
 - **Stop:** closes the session, which also stops any backend work still queued.
 - The session closes by itself after 10 minutes without speech. Click Start or tap Right Option to reconnect.
@@ -81,7 +83,14 @@ Latency per voice request from `logs/events.jsonl`: end of speech to tool call, 
 
 The driver's own "click by element id" route took about 2.5 s per click (a fixed wait inside the driver, cua issue #3928), so clicks go to the center of the element's frame instead.
 
-GPT-Live's part (end of speech to the backend's tool call) has not been measured yet on this Mac. `scripts/bench.py` shows it after a few spoken requests.
+Voice to action, measured 2026-09-19 from Cairo with a synthesized spoken question fed through the real WebRTC path (3 runs, `gpt-5.6-luna`, effort none):
+
+| From the end of speech to | Time |
+|---|---|
+| GPT-Live hands the request to the backend | 964 / 1146 / 1255 ms |
+| The tool call arrives and the action starts | 1532 / 1655 / 1810 ms |
+
+About 1 s of that is GPT-Live deciding the turn is over, which has no setting. `scripts/bench.py` shows the same numbers for your own spoken requests.
 
 ## Cost and privacy
 

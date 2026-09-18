@@ -383,4 +383,6 @@ class Desktop:
             result = {"error": str(err)}
         except (TypeError, ValueError) as err:
             result = {"error": f"Bad arguments: {err}"}
+        except Exception as err:  # never leave the backend waiting for a result
+            result = {"error": f"Internal error: {err!r}"}
         return result, (time.perf_counter() - started) * 1000

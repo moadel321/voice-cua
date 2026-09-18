@@ -19,6 +19,8 @@
       #mute { flex: 1; font-size: 22px; font-weight: 600; padding: 28px 18px; border-width: 2px; }
       #mute.live { border-color: var(--ok); color: var(--ok); }
       #mute.muted { border-color: var(--bad); color: var(--bad); }
+      input { flex: 1; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+      input:disabled { opacity: 0.4; }
       #tool { color: var(--dim); font-size: 14px; min-height: 20px; }
       #captions { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; height: 46vh; overflow-y: auto; display: grid; gap: 8px; align-content: start; }
       .turn { margin: 0; }
@@ -41,6 +43,10 @@
       <div class="row">
         <button id="mute" disabled>Microphone off</button>
       </div>
+      <form id="say" class="row">
+        <input id="text" placeholder="Or type a request, e.g. open Calculator" autocomplete="off" disabled />
+        <button id="send" disabled>Send</button>
+      </form>
       <div id="tool"></div>
       <div id="captions" aria-live="polite"></div>
       <footer>Tap <kbd>Right Option</kbd> anywhere to mute or unmute. Just talk, GPT-Live decides when you are done.</footer>
@@ -70,6 +76,7 @@
         startBtn.disabled = connected || connecting;
         stopBtn.disabled = !connected;
         muteBtn.disabled = !connected;
+        $("text").disabled = $("send").disabled = !connected;
         muteBtn.className = connected ? (muted ? "muted" : "live") : "";
         muteBtn.textContent = !connected ? "Microphone off" : muted ? "Muted. Click or tap Right Option to unmute" : "Listening. Click or tap Right Option to mute";
         // Muted audio never leaves the Mac: the track itself is switched off.
@@ -131,7 +138,12 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sdp: connection.localDescription.sdp }),
           });
-          if (!response.ok) throw new Error(await response.text());
+          if (!response.ok) {
+            const body = await response.text();
+            let message = body;
+            try { message = JSON.parse(body).detail || body; } catch {}
+            throw new Error(message);
+          }
           const result = await response.json();
           // The HTTP request started the session. Never send session.start on the data channel.
           await connection.setRemoteDescription({ type: "answer", sdp: result.transport.sdp });
@@ -142,6 +154,15 @@
       }
 
       startBtn.addEventListener("click", start);
+      $("say").addEventListener("submit", (event) => {
+        event.preventDefault();
+        const text = $("text").value.trim();
+        if (!text) return;
+        addDelta("user", text + " ");
+        lastSpeaker = null;
+        $("text").value = "";
+        fetch("/api/say", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+      });
       stopBtn.addEventListener("click", () => fetch("/api/stop", { method: "POST" }));
       muteBtn.addEventListener("click", () =>
         fetch("/api/mute", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ muted: null }) })

@@ -341,6 +341,21 @@ async def mute(request: Request) -> dict:
     return live.public()
 
 
+@app.post("/api/say")
+async def say(request: Request) -> dict:
+    """Send a typed request straight to the backend. OpenAI's documented typed-input path."""
+    text = str((await request.json()).get("text") or "").strip()
+    if not live.conn:
+        raise HTTPException(409, "Not connected")
+    if not text:
+        raise HTTPException(400, "text is required")
+    item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+    await live.conn.response.item.create(item=item)
+    await live.conn.response.create()
+    await log_event("out", {"type": "response.item.create", "item": item})
+    return {"ok": True}
+
+
 @app.post("/api/stop")
 async def stop() -> dict:
     await close_session()
