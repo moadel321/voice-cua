@@ -1,0 +1,37 @@
+{
+  "apps": [
+    {
+      "active": false,
+      "bundle_id": "com.apple.finder",
+      "kind": "desktop",
+      "last_used": null,
+      "launch_path": null,
+      "name": "Finder",
+      "pid": 716,
+      "running": true,
+      "windows": []
+    },
+    {
+      "active": true,
+      "bundle_id": "com.google.Chrome",
+      "kind": "desktop",
+      "last_used": null,
+      "launch_path": "/Applications/Google Chrome.app",
+      "name": "Google Chrome",
+      "pid": 33901,
+      "running": true,
+      "windows": []
+    },
+    {
+      "active": false,
+      "bundle_id": "net.whatsapp.WhatsApp",
+      "kind": "desktop",
+      "last_used": null,
+      "launch_path": "/Applications/WhatsApp.app",
+      "name": "‎WhatsApp",
+      "pid": 90394,
+      "running": true,
+      "windows": []
+    }
+  ]
+}

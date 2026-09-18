@@ -1,0 +1,45 @@
+{
+  "current_space_id": 1,
+  "windows": [
+    {
+      "app_name": "Google Chrome",
+      "bounds": {
+        "height": 852.0,
+        "width": 1496.0,
+        "x": 0.0,
+        "y": 28.0
+      },
+      "current_space_id": 1,
+      "is_on_screen": true,
+      "layer": 0,
+      "on_current_space": true,
+      "pid": 33901,
+      "space_ids": [
+        1
+      ],
+      "title": "Example Domain",
+      "window_id": 6322,
+      "z_index": 10
+    },
+    {
+      "app_name": "Cua Driver",
+      "bounds": {
+        "height": 967.0,
+        "width": 1496.0,
+        "x": 0.0,
+        "y": 0.0
+      },
+      "current_space_id": 1,
+      "is_on_screen": true,
+      "layer": 0,
+      "on_current_space": true,
+      "pid": 11309,
+      "space_ids": [
+        1
+      ],
+      "title": "",
+      "window_id": 7955,
+      "z_index": 9
+    }
+  ]
+}

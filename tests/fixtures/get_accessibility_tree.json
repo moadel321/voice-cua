@@ -1,0 +1,33 @@
+{
+  "apps": [
+    {
+      "bundle_id": "com.apple.finder",
+      "name": "Finder",
+      "pid": 716
+    },
+    {
+      "bundle_id": "com.google.Chrome",
+      "name": "Google Chrome",
+      "pid": 33901
+    },
+    {
+      "bundle_id": "net.whatsapp.WhatsApp",
+      "name": "‎WhatsApp",
+      "pid": 90394
+    }
+  ],
+  "windows": [
+    {
+      "app_name": "Google Chrome",
+      "pid": 33901,
+      "title": "Example Domain",
+      "window_id": 6322
+    },
+    {
+      "app_name": "Cua Driver",
+      "pid": 11309,
+      "title": "",
+      "window_id": 7955
+    }
+  ]
+}
