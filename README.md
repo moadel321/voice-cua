@@ -79,9 +79,23 @@ Latency per voice request from `logs/events.jsonl`: end of speech to tool call, 
 | Switch to an app that is already open | about 190 ms |
 | Open an app that is not running | about 2 s, mostly macOS starting the app |
 | Find a button in the front window | about 150-250 ms |
-| Click it | about 130 ms |
+| Click it | lands after about 1.5 s, the call returns after about 2.5 s |
 
-The driver's own "click by element id" route took about 2.5 s per click (a fixed wait inside the driver, cua issue #3928), so clicks go to the center of the element's frame instead.
+Shortcuts land at once. Clicks are slow inside the driver (cua issue #3928), so the backend is told to use a shortcut whenever one exists, for example cmd+3 for the third tab. The fast background pixel click was dropped: Chrome's tab strip silently ignored it.
+
+## How the control layer works
+
+- The backend model never sees the screen. It gets text only: the front app and window title, the running apps, and, when it asks, a list of controls from the front window's accessibility tree (role, label, position).
+- It acts through ten tools. Keys, typing, scrolling and menus go to whatever app is in front. Clicks go to a control it found first with `find_elements`.
+- A shortcut result carries the window title before and after, so the model can tell that a tab or window really changed instead of assuming it.
+- `find_elements` with role `tab` lists the browser's own tabs left to right and marks the active one. Radio buttons inside the page (YouTube's filter chips) are left out.
+- What it cannot do: anything that is not in the accessibility tree, such as canvas apps, games, video, or reading page content in detail. There are no screenshots in this version.
+
+Check a prompt change without touching the desktop:
+
+```bash
+uv run python scripts/dry_run.py "open the third tab in Chrome"
+```
 
 Voice to action, measured 2026-09-19 from Cairo with a synthesized spoken question fed through the real WebRTC path (3 runs, `gpt-5.6-luna`, effort none):
 

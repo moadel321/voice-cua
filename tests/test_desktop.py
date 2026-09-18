@@ -124,6 +124,51 @@ def test_compact_elements_drops_menu_rows_and_ancestors():
     assert compact_elements(elements, "clear") == [{"id": 4, "role": "button", "label": "All Clear"}]
 
 
+def row(index: int, role: str, label: str, parent: int, y: float | None, **extra) -> dict:
+    element = {"element_index": index, "role": role, "label": label, "parent_index": parent, **extra}
+    if y is not None:
+        element["frame"] = {"x": 0.0, "y": y, "w": 148.0, "h": 41.0}
+    return element
+
+
+# Shape and numbers copied from a real Chrome window showing YouTube: the page has its own radio
+# buttons under a tab group (parent 131, lower on screen, some scrolled out with no frame), and
+# the real tabs hang off the window row (parent 0) at the very top.
+CHROME_ROWS = [
+    row(1, "AXButton", "Back", 0, 70.0),
+    row(132, "AXRadioButton", "All", 131, 234.0),
+    row(134, "AXRadioButton", "Podcasts", 131, 234.0),
+    row(140, "AXRadioButton", "Politics News", 131, None),
+    row(351, "AXRadioButton", "Audio Benchmarks - Memory usage - 120 MB", 0, 28.0),
+    row(353, "AXRadioButton", "Hacker News - Memory usage - 53.1 MB", 0, 28.0, selected=True),
+    row(355, "AXRadioButton", "YouTube - Memory usage - 1.2 GB", 0, 28.0),
+    row(900, "AXMenuItem", "New Tab", 880, None),
+]
+
+
+def test_tabs_are_the_browsers_own_strip_in_order_not_radio_buttons_in_the_page():
+    # "Open the third tab" failed live twice over: first the model could not see tabs at all,
+    # then YouTube's filter chips were listed as tabs 1 to 8 and pushed the real ones down.
+    tabs = compact_elements(CHROME_ROWS, "", "tab")
+    assert [(t["position"], t["label"]) for t in tabs] == [(1, "Audio Benchmarks"), (2, "Hacker News"), (3, "YouTube")]
+
+
+def test_the_active_tab_is_marked():
+    tabs = compact_elements(CHROME_ROWS, "", "tab")
+    assert [t.get("selected", False) for t in tabs] == [False, True, False]
+
+
+def test_a_tab_found_by_name_keeps_its_real_position():
+    assert compact_elements(CHROME_ROWS, "youtube", "tab") == [
+        {"id": 355, "role": "radiobutton", "position": 3, "label": "YouTube"}
+    ]
+
+
+def test_a_window_with_one_group_of_tabs_keeps_them_all():
+    rows = [row(10, "AXRadioButton", "General", 5, 90.0), row(11, "AXRadioButton", "Advanced", 5, 90.0)]
+    assert [t["label"] for t in compact_elements(rows, "", "tab")] == ["General", "Advanced"]
+
+
 def test_normalize_url_adds_https_only_when_missing():
     assert normalize_url("youtube.com") == "https://youtube.com"
     assert normalize_url("http://localhost:3000") == "http://localhost:3000"

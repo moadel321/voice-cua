@@ -8,9 +8,15 @@ Measured on this Mac (cua-driver 0.28.2, macOS 27), which shaped the choices bel
 - `list_windows` takes about 4 ms and `get_accessibility_tree` about 20 ms.
 - `bring_to_front` only activates the app when it gets the real window id.
   Apps also own untitled 28 px ghost windows, and those make it report "partial".
-- `hotkey` with scope "desktop" takes about 50 ms.
-- A click by element token returns after about 2.5 s. A click by pixel returns
-  in about 100 ms, so `click_element` clicks the center of the element frame.
+- `hotkey` with scope "desktop" takes about 50 ms and lands at once, so shortcuts are
+  the fast path and the prompt prefers them.
+- Clicks are slow inside the driver (cua issue #3928). Measured on a Chrome tab:
+    accessibility press by token: lands after about 1.5 s, returns after about 2.5 s, always worked
+    pixel click, foreground:      lands after about 1.6 s, returns after about 2.6 s, worked
+    pixel click, background:      returns in 0.1 s but Chrome's tab strip ignored it (fine on Calculator)
+  `click_element` uses the accessibility press, and the foreground pixel click for the rest.
+- Chrome lists its tabs as radio buttons under the window row. Pages have radio buttons too,
+  see `tab_strip`.
 """
 
 from __future__ import annotations
@@ -30,6 +36,15 @@ PAGE_TITLE = "Voice CUA"
 DRIVER_APP = "Cua Driver"
 MENU_ROLES = {"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem", "AXWindow", "AXApplication"}
 MAX_MATCHES = 40
+# What the model may ask for, and the accessibility roles behind it. Chrome, Safari and
+# Finder all expose their tabs as radio buttons, in left-to-right order.
+ROLES = {
+    "tab": {"AXRadioButton", "AXTab"},
+    "button": {"AXButton", "AXPopUpButton", "AXMenuButton"},
+    "link": {"AXLink"},
+    "text field": {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"},
+    "checkbox": {"AXCheckBox", "AXSwitch"},
+}
 
 
 class DriverError(Exception):
@@ -122,18 +137,51 @@ def element_center_px(frame: dict, window_bounds: dict, scale: float) -> tuple[f
     return x, y
 
 
-def compact_elements(elements: list[dict], query: str) -> list[dict]:
-    """Keep the rows that match the query themselves, without menus and ancestors."""
+def tab_strip(rows: list[dict]) -> list[dict]:
+    """Keep the app's own tab strip and drop tab-like rows inside the page.
+
+    Seen live: a YouTube page has its own radio buttons ("All", "Podcasts", ...), which came
+    back as tabs 1 to 8 ahead of the real Chrome tabs. Rows of one strip share a parent, and
+    the app's strip is the group closest to the top of the window.
+    """
+    groups: dict[Any, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row.get("parent_index"), []).append(row)
+    if len(groups) < 2:
+        return rows
+    top = lambda group: min((r.get("frame") or {}).get("y", float("inf")) for r in group)  # noqa: E731
+    return min(groups.values(), key=top)
+
+
+def compact_elements(elements: list[dict], query: str, role: str | None = None) -> list[dict]:
+    """Keep the rows that match the query themselves, without menus and ancestors.
+
+    With a role, rows keep their on-screen order and get a 1-based position, so
+    "the third tab" is row 3 and not a guess.
+    """
     want = _norm(query)
     rows = [e for e in elements if e.get("role") not in MENU_ROLES]
+    if role:
+        rows = [e for e in rows if e.get("role") in ROLES.get(role, set())]
+    if role == "tab":
+        rows = tab_strip(rows)
     hits = [e for e in rows if want and want in _norm(f"{e.get('label') or ''} {e.get('value') or ''}")]
+    keep = {id(e) for e in (hits or rows)}  # a query with no hit falls back to every row
     out = []
-    for e in (hits or rows)[:MAX_MATCHES]:
+    for position, e in enumerate(rows, start=1):
+        if id(e) not in keep:
+            continue
+        if len(out) >= MAX_MATCHES:
+            break
         row = {"id": e["element_index"], "role": (e.get("role") or "").removeprefix("AX").lower()}
+        if role:
+            row["position"] = position
         if e.get("label"):
-            row["label"] = e["label"]
-        if e.get("value"):
+            row["label"] = re.sub(r" - Memory usage - [\d.]+ [KMG]B$", "", e["label"])  # Chrome hover text
+        if e.get("value") and not role:
             row["value"] = str(e["value"])[:80]
+        if e.get("selected"):
+            row["selected"] = True
         out.append(row)
     return out
 
@@ -173,9 +221,11 @@ TOOLS: list[dict] = [
     _tool("switch_to_app", "Bring an app that is already running to the front.", {"name": _STR}),
     _tool(
         "hotkey",
-        "Press a keyboard shortcut in the frontmost app. Modifiers first, one key last. "
-        "Examples: close window [cmd,w], quit [cmd,q], new tab [cmd,t], minimize [cmd,m], "
-        "full screen [ctrl,cmd,f], undo [cmd,z], address bar [cmd,l].",
+        "Press a macOS keyboard shortcut in the frontmost app. Modifiers first, one key last. "
+        "Examples: close window [cmd,w], quit [cmd,q], new tab [cmd,t], tab number 3 [cmd,3], minimize [cmd,m], "
+        "full screen [ctrl,cmd,f], undo [cmd,z], address bar [cmd,l]. "
+        "The result says the keys were sent and gives the front window title before and after, "
+        "which is how you check that a tab or window really changed.",
         {"keys": {"type": "array", "items": _STR}},
     ),
     _tool(
@@ -200,9 +250,10 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "find_elements",
-        "Find buttons, links, fields and other controls in the frontmost window whose label contains "
-        "the query. Returns ids for click_element.",
-        {"query": _STR},
+        "List controls in the frontmost window. query keeps rows whose label contains it, empty string keeps all. "
+        "role keeps one kind and numbers the rows left to right with position, so use role tab to list browser "
+        "tabs in order. Returns ids for click_element.",
+        {"query": _STR, "role": {"type": ["string", "null"], "enum": [*ROLES, None]}},
     ),
     _tool(
         "click_element",
@@ -296,17 +347,26 @@ class Desktop:
     async def switch_to_app(self, name: str) -> dict:
         return await self.open_app(name)
 
+    async def _sent(self, before: dict | None) -> dict:
+        """The driver can only say the keys went out. The window title shows what they did."""
+        await asyncio.sleep(0.15)
+        after = frontmost_window(await self._windows(on_screen_only=True))
+        title = lambda w: f"{w.get('app_name')}: {w.get('title')}" if w else None  # noqa: E731
+        return {"sent": True, "window_before": title(before), "window_after": title(after)}
+
     async def hotkey(self, keys: list[str]) -> dict:
         windows = await self._windows(on_screen_only=True)
-        refusal = guard_hotkey(keys, frontmost_window(windows), windows)
+        before = frontmost_window(windows)
+        refusal = guard_hotkey(keys, before, windows)
         if refusal:
             return {"refused": refusal}
         await self._call("hotkey", {"keys": keys, "scope": "desktop"})
-        return {"ok": True}
+        return await self._sent(before)
 
     async def press_key(self, key: str) -> dict:
+        before = frontmost_window(await self._windows(on_screen_only=True))
         await self._call("press_key", {"key": key, "scope": "desktop"})
-        return {"ok": True}
+        return await self._sent(before)
 
     async def type_text(self, text: str) -> dict:
         await self._call("type_text", {"text": text, "scope": "desktop"})
@@ -331,16 +391,18 @@ class Desktop:
         await self._call("invoke_menu", {"pid": front["pid"], "window_id": front["window_id"], "path": path})
         return {"ok": True}
 
-    async def find_elements(self, query: str) -> dict:
+    async def find_elements(self, query: str, role: str | None = None) -> dict:
         front = await self._front()
-        state = await self._call(
-            "get_window_state",
-            {"pid": front["pid"], "window_id": front["window_id"], "include_screenshot": False, "query": query},
-        )
-        elements = state.get("elements") or []
+        args: dict[str, Any] = {"pid": front["pid"], "window_id": front["window_id"], "include_screenshot": False}
+        if query.strip() and not role:  # with a role the full list is needed to number the rows
+            args["query"] = query
+        elements = (await self._call("get_window_state", args)).get("elements") or []
         self._found = {e["element_index"]: e for e in elements}
         self._found_window = front
-        return {"window": front.get("title") or front.get("app_name"), "matches": compact_elements(elements, query)}
+        return {
+            "window": front.get("title") or front.get("app_name"),
+            "matches": compact_elements(elements, query, role),
+        }
 
     async def click_element(self, id: int, double: bool | None = None) -> dict:
         element, window = self._found.get(id), self._found_window
@@ -348,14 +410,18 @@ class Desktop:
             return {"error": "Unknown id. Call find_elements first."}
         target = {"pid": window["pid"], "window_id": window["window_id"]}
         frame = element.get("frame") or {}
-        if frame.get("w", 0) < 3 or frame.get("h", 0) < 3:
+        if not double and ("AXPress" in (element.get("actions") or []) or frame.get("w", 0) < 3):
+            # The accessibility press. Slow inside the driver (lands after about 1.5 s) but it
+            # always lands, and the driver's cursor overlay glides to the target.
             await self._call("click", {**target, "element_token": element["element_token"]})
             return {"ok": True}
         current = next((w for w in await self._windows(pid=window["pid"]) if w["window_id"] == window["window_id"]), None)
         if not current:
             return {"error": "That window is gone. Call find_elements again."}
         x, y = element_center_px(frame, current["bounds"], self._scale)
-        await self._call("click", {**target, "x": x, "y": y, "count": 2 if double else 1})
+        # Foreground delivery: the background pixel click was silently ignored by Chrome's tab strip.
+        args = {**target, "x": x, "y": y, "count": 2 if double else 1, "delivery_mode": "foreground"}
+        await self._call("click", args)
         return {"ok": True}
 
     async def get_desktop_context(self) -> dict:
