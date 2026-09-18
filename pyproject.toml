@@ -1,0 +1,20 @@
+[project]
+name = "voice-cua"
+version = "0.1.0"
+description = "Voice control of a Mac: GPT-Live-1 for voice, gpt-5.6-luna for actions, cua-driver for the desktop"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "openai[realtime]>=3.16",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "mcp>=1.9",
+    "pynput>=1.7.7",
+    "python-dotenv>=1.0",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
