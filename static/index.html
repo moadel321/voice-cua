@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- server/desktop.py looks for this exact title so "close this window" never closes this page. -->
+    <title>Voice CUA</title>
+    <style>
+      :root { color-scheme: dark; --bg: #0e1116; --panel: #161b22; --line: #2a313c; --text: #e6edf3; --dim: #8b949e; --ok: #3fb950; --warn: #d29922; --bad: #f85149; }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 16px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; display: grid; place-items: start center; }
+      main { width: min(720px, 100%); padding: 32px 16px; display: grid; gap: 16px; }
+      header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+      h1 { font-size: 20px; margin: 0; letter-spacing: 0.2px; }
+      #status { color: var(--dim); font-size: 14px; }
+      .row { display: flex; gap: 12px; }
+      button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 18px; cursor: pointer; }
+      button:disabled { opacity: 0.4; cursor: default; }
+      #mute { flex: 1; font-size: 22px; font-weight: 600; padding: 28px 18px; border-width: 2px; }
+      #mute.live { border-color: var(--ok); color: var(--ok); }
+      #mute.muted { border-color: var(--bad); color: var(--bad); }
+      #tool { color: var(--dim); font-size: 14px; min-height: 20px; }
+      #captions { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px; height: 46vh; overflow-y: auto; display: grid; gap: 8px; align-content: start; }
+      .turn { margin: 0; }
+      .turn b { color: var(--dim); font-weight: 500; margin-right: 8px; }
+      .turn.assistant { color: #a5d6ff; }
+      footer { color: var(--dim); font-size: 13px; }
+      kbd { border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; background: var(--panel); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Voice CUA</h1>
+        <span id="status">Not connected</span>
+      </header>
+      <div class="row">
+        <button id="start">Start</button>
+        <button id="stop" disabled>Stop</button>
+      </div>
+      <div class="row">
+        <button id="mute" disabled>Microphone off</button>
+      </div>
+      <div id="tool"></div>
+      <div id="captions" aria-live="polite"></div>
+      <footer>Tap <kbd>Right Option</kbd> anywhere to mute or unmute. Just talk, GPT-Live decides when you are done.</footer>
+      <audio id="player" autoplay></audio>
+    </main>
+
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const statusEl = $("status"), startBtn = $("start"), stopBtn = $("stop"), muteBtn = $("mute");
+      const toolEl = $("tool"), captions = $("captions"), player = $("player");
+      let peer = null, microphone = null, events = null, muted = false, connecting = false;
+      let lastSpeaker = null, lastRow = null;
+
+      function addDelta(speaker, text) {
+        if (speaker !== lastSpeaker || !lastRow) {
+          lastRow = document.createElement("p");
+          lastRow.className = "turn " + speaker;
+          lastRow.innerHTML = "<b>" + (speaker === "user" ? "You" : "Mac") + "</b><span></span>";
+          captions.appendChild(lastRow);
+          lastSpeaker = speaker;
+        }
+        lastRow.lastChild.textContent += text;
+        captions.scrollTop = captions.scrollHeight;
+      }
+
+      function render(connected) {
+        startBtn.disabled = connected || connecting;
+        stopBtn.disabled = !connected;
+        muteBtn.disabled = !connected;
+        muteBtn.className = connected ? (muted ? "muted" : "live") : "";
+        muteBtn.textContent = !connected ? "Microphone off" : muted ? "Muted. Click or tap Right Option to unmute" : "Listening. Click or tap Right Option to mute";
+        // Muted audio never leaves the Mac: the track itself is switched off.
+        if (microphone) for (const track of microphone.getAudioTracks()) track.enabled = connected && !muted;
+      }
+
+      function cleanup(message) {
+        if (events) events.close();
+        if (peer) peer.close();
+        if (microphone) for (const track of microphone.getTracks()) track.stop();
+        peer = microphone = events = null;
+        connecting = false;
+        lastSpeaker = lastRow = null;
+        statusEl.textContent = message || "Not connected";
+        render(false);
+      }
+
+      async function start() {
+        if (peer || connecting) return;
+        connecting = true;
+        render(false);
+        statusEl.textContent = "Connecting…";
+        try {
+          const connection = new RTCPeerConnection();
+          peer = connection;
+          connection.addEventListener("track", (event) => {
+            player.srcObject = new MediaStream([event.track]);
+            player.play().catch(() => (statusEl.textContent = "Click the page once to allow sound."));
+          });
+          // Echo cancellation keeps GPT-Live from hearing its own voice through the speakers.
+          microphone = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+          for (const track of microphone.getAudioTracks()) connection.addTrack(track, microphone);
+
+          // The data channel has to exist before the offer is created.
+          events = connection.createDataChannel("oai-events");
+          events.addEventListener("message", ({ data }) => {
+            const event = JSON.parse(data);
+            if (event.type === "session.started") statusEl.textContent = "Connected";
+            else if (event.type === "session.input_transcript.delta") addDelta("user", event.delta);
+            else if (event.type === "session.output_transcript.delta") addDelta("assistant", event.delta);
+            else if (event.type === "session.closed") cleanup("Session closed");
+            else if (event.type === "error") statusEl.textContent = (event.error && event.error.message) || "Error";
+          });
+          events.addEventListener("close", () => { if (peer === connection) cleanup("Connection closed"); });
+
+          await connection.setLocalDescription(await connection.createOffer());
+          if (connection.iceGatheringState !== "complete") {
+            await new Promise((resolve, reject) => {
+              const timeout = setTimeout(() => reject(new Error("Timed out while gathering ICE candidates")), 10000);
+              connection.addEventListener("icegatheringstatechange", () => {
+                if (connection.iceGatheringState === "complete") { clearTimeout(timeout); resolve(); }
+              });
+            });
+          }
+          const response = await fetch("/api/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sdp: connection.localDescription.sdp }),
+          });
+          if (!response.ok) throw new Error(await response.text());
+          const result = await response.json();
+          // The HTTP request started the session. Never send session.start on the data channel.
+          await connection.setRemoteDescription({ type: "answer", sdp: result.transport.sdp });
+          connecting = false;
+        } catch (error) {
+          cleanup(error instanceof Error ? error.message : String(error));
+        }
+      }
+
+      startBtn.addEventListener("click", start);
+      stopBtn.addEventListener("click", () => fetch("/api/stop", { method: "POST" }));
+      muteBtn.addEventListener("click", () =>
+        fetch("/api/mute", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ muted: null }) })
+      );
+
+      // The server owns the mute state, so the page button and the global key stay in step.
+      const feed = new EventSource("/api/events");
+      feed.addEventListener("message", ({ data }) => {
+        const state = JSON.parse(data);
+        if (state.action === "connect") return start();
+        muted = !!state.muted;
+        if (state.last_tool) toolEl.textContent = "Last action: " + state.last_tool;
+        if (state.error) statusEl.textContent = state.error;
+        render(!!state.connected && !!peer);
+      });
+    </script>
+  </body>
+</html>
