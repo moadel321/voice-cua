@@ -51,6 +51,39 @@ Open <http://localhost:7300> in Chrome, click **Start**, allow the microphone. T
 
 Things to try: open Google Chrome, close this window, switch to Finder, new tab, open youtube.com in Chrome, scroll down, minimize this, make it full screen, type hello world, quit Safari, click the Wi-Fi button in System Settings, File > New Window, what apps are open?
 
+## The local version (no GPT-Live)
+
+Built for speed: nothing waits for a cloud model to decide that you stopped talking.
+
+| Step | What does it | Where |
+|---|---|---|
+| Hear | NVIDIA Parakeet Unified 0.6B (CoreML), the copy VoiceInk already keeps in `~/Library/Application Support/FluidAudio/Models`. Nothing is downloaded | this Mac, Neural Engine, through the Swift helper in `ears/` |
+| Notice you stopped | Silero voice-activity model plus two timers (`FAST_SILENCE_MS`, `SAFE_SILENCE_MS`) | this Mac |
+| Decide | `qwen-3.8-27b` with thinking off | Cerebras (or Groq, or LM Studio: three lines in `.env`) |
+| Act | cua-driver, the same ten tools as the GPT-Live version | this Mac |
+
+Safe lane: work starts after 300 ms of silence. Harmless actions (open or switch app, tab number, new tab, scroll) run at once. Anything that could lose work (close, quit, type, click, any other shortcut) waits until the silence reaches 700 ms, and is dropped if you start talking again. The model also answers WAIT for a sentence that is clearly unfinished.
+
+Build the helper once (fetches the FluidAudio Swift source, no models):
+
+```bash
+cd ears && swift build -c release
+```
+
+Put your Cerebras key after `LLM_API_KEY=` in `.env`, then:
+
+```bash
+uv run python -m local.app
+```
+
+Just talk. Tap Right Option to mute. There is no voice reply in this version, the terminal shows what it heard and did.
+
+Try it without a microphone and without touching the desktop:
+
+```bash
+uv run python -m local.app --dry-run --say "Open Google Chrome" "Close this window"
+```
+
 ## Check it
 
 ```bash
