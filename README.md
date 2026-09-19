@@ -76,7 +76,11 @@ Put your Cerebras key after `LLM_API_KEY=` in `.env`, then:
 uv run python -m local.app
 ```
 
-Just talk. Tap Right Option to mute. There is no voice reply in this version, the terminal shows what it heard and did.
+Just talk. Tap Right Option to mute. It stays silent when a request worked, and says one short sentence when something failed or it has to ask (`--no-voice` keeps it silent). The terminal shows what it heard and did.
+
+The voice is Kokoro-82M through MLX, from the Hugging Face cache (`prince-canuma/Kokoro-82M`, nothing is downloaded at run time). It loads in about 3 s in the background and then needs about 100 ms before the first sound. `TTS_VOICE` (default `af_heart`) and `TTS_SPEED` (default `1.1`) in `.env` change it. Until it is loaded, or if it fails, the macOS voice speaks.
+
+The microphone goes through the `ears` helper with macOS echo cancellation, so a video playing on this Mac is not heard as a request. Rebuild the helper after pulling (`cd ears && swift build -c release`). `ECHO_CANCEL=0` in `.env` gives the plain microphone.
 
 Try it without a microphone and without touching the desktop:
 

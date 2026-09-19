@@ -36,6 +36,14 @@ struct Ears {
     }
 
     static func main() async {
+        if CommandLine.arguments.contains("--mic") {
+            let mic = Mic()
+            do { try mic.start() } catch {
+                FileHandle.standardError.write(Data("mic: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+            while true { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+        }
         let folder =
             CommandLine.arguments.count > 1
             ? URL(fileURLWithPath: CommandLine.arguments[1])

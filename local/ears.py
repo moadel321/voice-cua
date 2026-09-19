@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
+from contextlib import suppress
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,7 +149,15 @@ class Transcriber:
 
 
 async def microphone(queue: asyncio.Queue) -> None:
-    """Puts 32 ms chunks of 16-bit mono audio on the queue until cancelled."""
+    """Puts 32 ms chunks of 16-bit mono audio on the queue until cancelled.
+
+    First choice is the helper's microphone, which removes what this Mac is playing itself: a
+    video that was playing got heard as requests. ECHO_CANCEL=0, or any trouble with it, gives
+    the plain microphone.
+    """
+    if os.getenv("ECHO_CANCEL", "1") != "0" and HELPER.exists():
+        problem = await echo_cancelled_microphone(queue)
+        print(f"  (echo cancellation is off: {problem}. Using the plain microphone.)")
     import sounddevice as sd
 
     loop = asyncio.get_running_loop()
@@ -157,6 +167,34 @@ async def microphone(queue: asyncio.Queue) -> None:
 
     with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=CHUNK, callback=on_audio):
         await asyncio.Event().wait()
+
+
+async def echo_cancelled_microphone(queue: asyncio.Queue) -> str:
+    """Runs until cancelled. Returns only when it cannot work, with the reason."""
+    proc = await asyncio.create_subprocess_exec(
+        str(HELPER), "--mic", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, stdin=asyncio.subprocess.DEVNULL
+    )
+    assert proc.stdout and proc.stderr
+    try:
+        first = b""
+        try:
+            while len(first) < RATE * 2:  # one second: all zeros means macOS gave it no microphone
+                first += await asyncio.wait_for(proc.stdout.readexactly(CHUNK * 2), timeout=5)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+            return (await proc.stderr.read()).decode(errors="replace").strip()[-200:] if proc.returncode is not None else "no audio came"
+        if not any(first):
+            return "it only gave silence"
+        print("  (echo cancellation is on: what this Mac plays is not heard)")
+        for start in range(0, len(first), CHUNK * 2):
+            queue.put_nowait(first[start : start + CHUNK * 2])
+        while True:
+            try:
+                queue.put_nowait(await proc.stdout.readexactly(CHUNK * 2))
+            except asyncio.IncompleteReadError:
+                return "the helper stopped"
+    finally:
+        with suppress(ProcessLookupError):
+            proc.kill()
 
 
 async def wav_file(queue: asyncio.Queue, pcm16: bytes, lead_ms: int = 400, tail_ms: int = 1500) -> None:

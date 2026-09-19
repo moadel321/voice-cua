@@ -52,6 +52,10 @@ class RunLog:
             lines.append(f"**Answer:** {record['answer']}")
         self._write("\n".join(lines) + "\n")
 
+    def note(self, line: str) -> None:
+        """One more line under the section that was written last."""
+        self._write(line + "\n")
+
     def close(self) -> None:
         acted = [r for r in self.records if r["steps"]]
         timed = [r["voice_end_to_action_ms"] for r in self.records if r["voice_end_to_action_ms"] is not None]

@@ -24,8 +24,12 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import os
+import plistlib
 import re
 import shutil
+import signal
+import subprocess
 import time
 import unicodedata
 from typing import Any
@@ -153,7 +157,7 @@ def tab_strip(rows: list[dict]) -> list[dict]:
     return min(groups.values(), key=top)
 
 
-def compact_elements(elements: list[dict], query: str, role: str | None = None) -> list[dict]:
+def compact_elements(elements: list[dict], query: str, role: str | None = None, fallback: bool = True) -> list[dict]:
     """Keep the rows that match the query themselves, without menus and ancestors.
 
     With a role, rows keep their on-screen order and get a 1-based position, so
@@ -166,7 +170,7 @@ def compact_elements(elements: list[dict], query: str, role: str | None = None) 
     if role == "tab":
         rows = tab_strip(rows)
     hits = [e for e in rows if want and want in _norm(f"{e.get('label') or ''} {e.get('value') or ''}")]
-    keep = {id(e) for e in (hits or rows)}  # a query with no hit falls back to every row
+    keep = {id(e) for e in (hits or (rows if fallback or not want else []))}  # a query with no hit falls back to every row
     out = []
     for position, e in enumerate(rows, start=1):
         if id(e) not in keep:
@@ -184,6 +188,23 @@ def compact_elements(elements: list[dict], query: str, role: str | None = None) 
             row["selected"] = True
         out.append(row)
     return out
+
+
+def dock_icons(prefs: dict) -> list[dict]:
+    """Finder is always first and is not in the list. Apps that are running but not kept in the Dock are not here."""
+    label = lambda item: (item.get("tile-data") or {}).get("file-label")  # noqa: E731
+    names = ["Finder", *filter(None, map(label, prefs.get("persistent-apps") or []))]
+    return [{"position": n, "name": name} for n, name in enumerate(names, start=1)]
+
+
+def own_processes() -> set[int]:
+    """This process and everything above it: the terminal that runs the app must not be killed."""
+    pids, pid = set(), os.getpid()
+    while pid > 1 and pid not in pids:
+        pids.add(pid)
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        pid = int(out) if out.isdigit() else 0
+    return pids
 
 
 def normalize_url(url: str) -> str:
@@ -266,6 +287,18 @@ TOOLS: list[dict] = [
         "click_element",
         "Click a control by the id returned from the latest find_elements call.",
         {"id": {"type": "integer"}, "double": {"type": ["boolean", "null"]}},
+    ),
+    _tool(
+        "get_dock",
+        "The icons in the Dock, left to right, with their position. Use it when the user points at the Dock by "
+        "position (\"the fifth icon in the dock\"), then call open_app with that name.",
+        {},
+    ),
+    _tool(
+        "force_quit",
+        "Force quit a running app. Unsaved work in it is lost. Only when the user says force quit or force close, "
+        "or when a normal quit with cmd+q was tried and the app is still there.",
+        {"name": {**_STR, "description": "App name, e.g. OpenCode"}},
     ),
     _tool(
         "get_desktop_context",
@@ -371,12 +404,19 @@ class Desktop:
 
     async def _sent(self, before: dict | None) -> dict:
         """The driver can only say the keys went out. The window title shows what they did."""
-        await asyncio.sleep(0.15)
-        after = frontmost_window(await self._windows(on_screen_only=True))
         title = lambda w: f"{w.get('app_name')}: {w.get('title')}" if w else None  # noqa: E731
+        # A minimize showed the old title at 150 ms and the new one at 300 ms, so look until it
+        # changes. The keys have landed already: only a shortcut that changes nothing waits it out.
+        for _ in range(7):
+            await asyncio.sleep(0.1)
+            after = frontmost_window(await self._windows(on_screen_only=True))
+            if title(after) != title(before):
+                break
         return {"sent": True, "window_before": title(before), "window_after": title(after)}
 
     async def hotkey(self, keys: list[str], app: str | None = None) -> dict:
+        if len(keys) == 1:  # the driver wants at least one modifier here, and models do send ["space"]
+            return await self.press_key(keys[0], app)
         if failed := await self._focus(app):
             return failed
         windows = await self._windows(on_screen_only=True)
@@ -423,22 +463,34 @@ class Desktop:
         await self._call("invoke_menu", {"pid": front["pid"], "window_id": front["window_id"], "path": path})
         return {"ok": True}
 
-    async def find_elements(self, query: str, role: str | None = None, app: str | None = None) -> dict:
+    async def find_elements(self, query: str | None, role: str | None = None, app: str | None = None) -> dict:
         if failed := await self._focus(app):
             return failed
-        front = await self._front()
-        args: dict[str, Any] = {"pid": front["pid"], "window_id": front["window_id"], "include_screenshot": False}
-        if query.strip() and not role:  # with a role the full list is needed to number the rows
-            args["query"] = query
-        elements = (await self._call("get_window_state", args)).get("elements") or []
-        self._found = {e["element_index"]: e for e in elements}
-        self._found_window = front
-        return {
-            "window": front.get("title") or front.get("app_name"),
-            "matches": compact_elements(elements, query, role),
-        }
+        query = query or ""  # models send null for "everything"
+        windows = await self._windows(on_screen_only=True)
+        front = frontmost_window(windows)
+        if not front:
+            raise DriverError("No window is in front right now.")
+        # An alert or dialog is a window of its own. "Don't Reopen" sat in one while only the main
+        # window was read, so the app's other windows are tried when the front one has no match.
+        others = [w for w in real_windows(windows) if w.get("pid") == front["pid"] and w["window_id"] != front["window_id"] and w.get("is_on_screen")]
+        trees: list[list[dict]] = []
+        for window in [front, *others]:
+            # No query goes to the driver: it matches "Don't" against the curly "Don’t" and finds nothing.
+            state = await self._call("get_window_state", {"pid": window["pid"], "window_id": window["window_id"], "include_screenshot": False})
+            trees.append(state.get("elements") or [])
+            matches = compact_elements(trees[-1], query, role, fallback=False)
+            if matches:
+                break
+        else:  # no match in any window: show every row of the front one
+            window, matches = front, compact_elements(trees[0], query, role)
+            trees.append(trees[0])
+        self._found = {e["element_index"]: e for e in trees[-1]}
+        self._found_window = window
+        return {"window": window.get("title") or window.get("app_name"), "matches": matches}
 
     async def click_element(self, id: int, double: bool | None = None) -> dict:
+        double = double is True or str(double).lower() == "true"  # Cerebras sent the text "false": that was a double click
         element, window = self._found.get(id), self._found_window
         if not element or not window:
             return {"error": "Unknown id. Call find_elements first."}
@@ -457,6 +509,22 @@ class Desktop:
         args = {**target, "x": x, "y": y, "count": 2 if double else 1, "delivery_mode": "foreground"}
         await self._call("click", args)
         return {"ok": True}
+
+    async def get_dock(self) -> dict:
+        raw = await asyncio.to_thread(subprocess.run, ["defaults", "export", "com.apple.dock", "-"], capture_output=True)
+        return {"icons": dock_icons(plistlib.loads(raw.stdout))}
+
+    async def force_quit(self, name: str) -> dict:
+        tree = await self._call("get_accessibility_tree", {})
+        app = resolve_app(name, [{**a, "running": True} for a in tree.get("apps", [])])
+        if not app or not app.get("pid"):
+            return {"error": f"No running app named {name!r}."}
+        if app["pid"] in own_processes():
+            return {"refused": f"I run inside {app['name']}, so I did not force quit it."}
+        if any(w.get("pid") == app["pid"] and PAGE_TITLE in (w.get("title") or "") for w in await self._windows()):
+            return {"refused": f"My control page runs inside {app['name']}, so I did not force quit it."}
+        os.kill(app["pid"], signal.SIGKILL)
+        return {"ok": True, "force_quit": app["name"].strip("‎ ")}
 
     async def get_desktop_context(self) -> dict:
         tree = await self._call("get_accessibility_tree", {})

@@ -13,6 +13,7 @@ from server.desktop import (
     PAGE_TITLE,
     best_window,
     compact_elements,
+    dock_icons,
     element_center_px,
     frontmost_window,
     guard_hotkey,
@@ -172,3 +173,18 @@ def test_a_window_with_one_group_of_tabs_keeps_them_all():
 def test_normalize_url_adds_https_only_when_missing():
     assert normalize_url("youtube.com") == "https://youtube.com"
     assert normalize_url("http://localhost:3000") == "http://localhost:3000"
+
+
+def test_a_button_in_a_dialog_is_not_hidden_by_the_list_of_everything_else():
+    # "Don't Reopen" sat in an alert window. The main window had no match and answered with all its
+    # rows, so the alert was never read. Without the fallback a window with no match gives nothing.
+    rows = [row(1, "AXButton", "Hide sidebar", 0, 10.0)]
+    assert compact_elements(rows, "Don't Reopen", fallback=False) == []
+    assert len(compact_elements(rows, "Don't Reopen")) == 1
+    alert = [row(1, "AXButton", "Don’t Reopen", 0, 10.0), row(2, "AXButton", "Reopen", 0, 10.0)]
+    assert [m["label"] for m in compact_elements(alert, "Don't Reopen", fallback=False)] == ["Don’t Reopen"]
+
+
+def test_the_dock_is_numbered_the_way_it_looks_with_finder_first():
+    prefs = {"persistent-apps": [{"tile-data": {"file-label": "Slack"}}, {"tile-data": {}}, {"tile-data": {"file-label": "Notes"}}]}
+    assert dock_icons(prefs) == [{"position": 1, "name": "Finder"}, {"position": 2, "name": "Slack"}, {"position": 3, "name": "Notes"}]

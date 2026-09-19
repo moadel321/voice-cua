@@ -20,13 +20,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 
 from server.desktop import TOOLS, Desktop
 from server.prompts import backend_instructions
 
 MAX_STEPS = 6
-OBSERVE = {"find_elements", "get_desktop_context"}  # their results are for the model, so it gets another turn
+OBSERVE = {"find_elements", "get_desktop_context", "get_dock"}  # they only look, so they are always safe
 ALWAYS_SAFE = {"open_app", "switch_to_app", "scroll", *OBSERVE}
 SAFE_HOTKEYS = {
     frozenset(keys)
@@ -43,7 +43,9 @@ LOCAL_NOTE = """
 The request below comes from live speech recognition. It can hold small mistakes, and it can be cut off in the middle of a sentence.
 If it is clearly unfinished ("can you", "open the"), or it is not a request to you at all, call the wait tool.
 You can only change anything by calling a tool. Words alone do nothing, so never write that something was opened, closed or done unless a tool result shows it.
-Nothing you write is spoken. After a tool result, answer with two or three words.
+A close or quit that does not fit the rest of the sentence was probably misheard ("Close LMS. Click the update button" was "In LM Studio, click the update button"). Skip the close or quit and do the rest.
+After every tool result you get another turn. Go on if the request has more steps. Never send the same call twice.
+When the request is done and the results show that it worked, answer with the single word OK and nothing else: do not describe what you did. Only when something failed, or you must ask, answer with one short sentence: it is spoken aloud.
 """
 
 # The first turn must call a tool, so that a text-only "Opened Chrome." cannot happen even with
@@ -77,9 +79,10 @@ def thinking(message) -> str:
 
 
 def clean_args(raw: str) -> dict:
-    """Some servers write the string "null" for an empty optional field."""
+    """Some servers write the string "null" for an empty optional field, and "false" for a boolean."""
+    words = {"null": None, "None": None, "": None, "true": True, "false": False}
     args = json.loads(raw or "{}")
-    return {k: (None if v in ("null", "None", "") else v) for k, v in args.items()}
+    return {k: (words[v] if isinstance(v, str) and v in words else v) for k, v in args.items()}
 
 
 @dataclass
@@ -128,18 +131,26 @@ class Brain:
         await self._ask([{"role": "user", "content": "Are you there?"}])
         return (time.perf_counter() - started) * 1000
 
-    async def _ask(self, turn: list[dict]):
-        first = turn[-1]["role"] == "user"
-        return await self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "system", "content": self.system}, *(m for past in self.history for m in past), *turn],
-            tools=CHAT_TOOLS,
-            tool_choice="required" if first else "auto",
-            parallel_tool_calls=True,
-            temperature=0,
-            max_completion_tokens=600,  # the thinking counts too
-            extra_body={"reasoning_effort": self.effort},
-        )
+    async def _ask(self, turn: list[dict], must_call: bool | None = None):
+        if must_call is None:
+            must_call = turn[-1]["role"] == "user"
+        try:
+            return await self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "system", "content": self.system}, *(m for past in self.history for m in past), *turn],
+                tools=CHAT_TOOLS,
+                tool_choice="required" if must_call else "auto",
+                parallel_tool_calls=True,
+                temperature=0,
+                max_completion_tokens=600,  # the thinking counts too
+                extra_body={"reasoning_effort": self.effort},
+            )
+        except BadRequestError as err:
+            # Cerebras answers 400 "Failed to generate tool call but tool_choice = 'required'" when the
+            # model insists on text ("no no, it's not that one"). Let it say so.
+            if must_call and "tool" in str(err).lower():
+                return await self._ask(turn, must_call=False)
+            raise
 
     async def handle(self, text: str, gate: Gate) -> Outcome:
         outcome = Outcome()
@@ -153,9 +164,10 @@ class Brain:
             calls = message.tool_calls or []
             if not calls or any(c.function.name == WAIT for c in calls):
                 outcome.answer = "WAIT" if calls else (message.content or "").strip()
+                if not calls:
+                    turn.append({"role": "assistant", "content": outcome.answer or "OK"})
                 break
             turn.append({"role": "assistant", "content": message.content or "", "tool_calls": [c.model_dump() for c in calls]})
-            again = False
             for call in calls:
                 name, args = call.function.name, clean_args(call.function.arguments)
                 safe = is_safe(name, args)
@@ -167,11 +179,11 @@ class Brain:
                 result, tool_ms = await self.desktop.dispatch(name, args)
                 outcome.steps.append(Step(name, args, result, safe, llm_ms, wait_ms, tool_ms))
                 turn.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)})
-                again = again or name in OBSERVE or "error" in result or "refused" in result
-            if not again:
-                break
+            # The model always sees the results and gets another turn: it is how a hotkey that changed
+            # nothing gets reported, and how "quit it, then open Notes" gets its second step. The
+            # action has already run by then, so this costs the user no waiting.
         if outcome.steps and not outcome.cancelled:
             if turn[-1]["role"] == "tool":
-                turn.append({"role": "assistant", "content": outcome.answer or "Done."})
+                turn.append({"role": "assistant", "content": "I stopped after too many steps."})
             self.history = (self.history + [turn])[-2:]
         return outcome

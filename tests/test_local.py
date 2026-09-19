@@ -1,5 +1,5 @@
 """Tests for the local (no GPT-Live) version: when it decides you stopped talking, and which
-actions may run on that guess. No microphone, model or desktop involved.
+actions may run on that guess. No microphone, model or desktop involved (the brain tests use fakes).
 """
 
 from __future__ import annotations
@@ -95,6 +95,8 @@ def test_the_string_null_from_some_servers_becomes_a_real_empty_value():
     assert clean_args('{"keys": ["cmd", "w"], "app": "null"}') == {"keys": ["cmd", "w"], "app": None}
     assert clean_args('{"name": "Google Chrome", "url": ""}') == {"name": "Google Chrome", "url": None}
     assert clean_args("") == {}
+    # Cerebras sent "double": "false". As text that is true, and every click became a double click.
+    assert clean_args('{"id": 3, "double": "false"}') == {"id": 3, "double": False}
 
 
 class FakeModel:
@@ -170,5 +172,66 @@ def test_a_launch_writes_one_readable_file_with_the_whole_chain(tmp_path):
 
 def test_the_reasoning_of_every_model_call_is_kept_for_the_log():
     brain = Brain(FakeDesktop(), ["Google Chrome"])  # type: ignore[arg-type]
-    brain.client = FakeModel(SimpleNamespace(content="", tool_calls=[call("scroll", '{"direction": "down"}')], model_extra={"reasoning": " Scroll it. "}))
-    assert ask(brain, "Scroll down").reasoning == ["Scroll it."]
+    brain.client = FakeModel(
+        SimpleNamespace(content="", tool_calls=[call("scroll", '{"direction": "down"}')], model_extra={"reasoning": " Scroll it. "}),
+        SimpleNamespace(content="OK", tool_calls=None),
+    )
+    assert ask(brain, "Scroll down").reasoning == ["Scroll it.", ""]
+
+
+def test_the_model_sees_every_result_so_it_can_report_a_failure_or_take_the_next_step():
+    # "Close LMS. Click the update button": it quit the app and stopped, and a cmd+w that changed
+    # nothing was never reported, because the loop ended after the first action.
+    desktop = FakeDesktop()
+    brain = Brain(desktop, ["Notes"])  # type: ignore[arg-type]
+    brain.client = FakeModel(
+        SimpleNamespace(content="", tool_calls=[call("hotkey", '{"keys": ["cmd", "q"], "app": null}')]),
+        SimpleNamespace(content="", tool_calls=[call("open_app", '{"name": "Notes", "url": null}')]),
+        SimpleNamespace(content="OK", tool_calls=None),
+    )
+    outcome = ask(brain, "Quit this, then open Notes")
+    assert desktop.ran == ["hotkey", "open_app"] and outcome.answer == "OK"
+    assert brain.client.requests[1]["messages"][-1]["role"] == "tool"
+    assert brain.history[-1][-1] == {"role": "assistant", "content": "OK"}
+
+
+def test_a_refused_forced_tool_call_is_asked_again_as_a_free_answer():
+    # Cerebras: 400 "Failed to generate tool call but tool_choice = 'required'" for "no no, it's not that one".
+    from openai import BadRequestError
+
+    class Refusing(FakeModel):
+        async def create(self, **request):
+            if request["tool_choice"] == "required":
+                self.requests.append(request)
+                err = BadRequestError.__new__(BadRequestError)  # its own __init__ wants a real HTTP response
+                Exception.__init__(err, "Failed to generate tool call but tool_choice = 'required'.")
+                raise err
+            return await super().create(**request)
+
+    brain = Brain(FakeDesktop(), ["Notes"])  # type: ignore[arg-type]
+    brain.client = Refusing(SimpleNamespace(content="Which one did you mean?", tool_calls=None))
+    outcome = ask(brain, "no no, it's not that one")
+    assert [r["tool_choice"] for r in brain.client.requests] == ["required", "auto"]
+    assert outcome.answer == "Which one did you mean?" and not outcome.steps
+
+
+def test_what_the_microphone_recorded_while_the_voice_spoke_is_thrown_away():
+    # First live run with a voice: every spoken answer came back as the next request, because the
+    # audio loop stands still during the speech and the microphone's chunks wait in the queue.
+    from local.app import App
+
+    class FakeVoice:
+        async def say(self, sentence: str) -> str:
+            app.queue.put_nowait(b"the voice itself")  # arrives while speaking
+            return "fake"
+
+    app = App.__new__(App)
+    app.voice, app.runlog, app.speaking, app.heard_myself = FakeVoice(), None, False, False
+    app.endpointer = SimpleNamespace(reset=lambda: None)
+
+    async def scenario():
+        app.queue = asyncio.Queue()
+        await app.say("It didn't close.")
+
+    asyncio.run(scenario())
+    assert app.queue.empty() and app.heard_myself and not app.speaking

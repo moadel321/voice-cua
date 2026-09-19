@@ -7,6 +7,7 @@ Test:  uv run python -m local.app --dry-run --say "Open Google Chrome" "Close th
         --dry-run answers every tool call with "ok" so nothing on the desktop is touched)
 
 Tap Right Option to mute or unmute (needs Input Monitoring for your terminal).
+It only talks when something failed or it has to ask. --no-voice keeps it silent.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from pysilero_vad import SileroVoiceActivityDetector
 from local.brain import Brain, Outcome
 from local.ears import CHUNK, Endpointer, Event, Transcriber, microphone, wav_file
 from local.runlog import RunLog
+from local.voice import Voice
 from server.desktop import Desktop
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,15 +38,20 @@ RUNS = ROOT / "logs" / "runs"  # one readable file per launch
 
 
 class DryDesktop:
-    """Real app names, but every tool call just answers ok. For benchmarks."""
+    """Real app names, but every tool call just answers ok. For benchmarks.
 
-    def __init__(self, names: list[str]) -> None:
-        self._names = names
+    The two tools that only read (the Dock, what is in front) run for real when a desktop is given.
+    """
+
+    def __init__(self, names: list[str], real: Desktop | None = None) -> None:
+        self._names, self._real = names, real
 
     def installed_names(self) -> list[str]:
         return self._names
 
     async def dispatch(self, name: str, arguments) -> tuple[dict, float]:
+        if self._real and name in {"get_dock", "get_desktop_context"}:
+            return await self._real.dispatch(name, arguments)
         return {"ok": True}, 0.0
 
 
@@ -57,8 +64,11 @@ def synthesize(sentence: str) -> bytes:
 
 
 class App:
-    def __init__(self, ears: Transcriber, brain: Brain, fast_ms: int, safe_ms: int, runlog: RunLog | None = None) -> None:
-        self.ears, self.brain, self.runlog = ears, brain, runlog
+    def __init__(self, ears: Transcriber, brain: Brain, fast_ms: int, safe_ms: int, runlog: RunLog | None = None, voice: Voice | None = None) -> None:
+        self.ears, self.brain, self.runlog, self.voice = ears, brain, runlog, voice
+        self.speaking = False
+        self.queue: asyncio.Queue | None = None
+        self.heard_myself = False
         self.endpointer = Endpointer(fast_ms=fast_ms, safe_ms=safe_ms)
         self.vad = SileroVoiceActivityDetector()
         self.muted = False
@@ -73,14 +83,17 @@ class App:
 
     async def run(self, queue: asyncio.Queue) -> None:
         pending = b""
+        self.queue = queue
         while True:
             pending += await queue.get()
             while len(pending) >= CHUNK * 2:
                 chunk, pending = pending[: CHUNK * 2], pending[CHUNK * 2 :]
-                if self.muted:
+                if self.muted or self.speaking:
                     continue
                 for event in self.endpointer.feed(self.vad(chunk), chunk):
                     await self.on_event(event)
+                if self.heard_myself:  # on_event waited while the voice spoke: what is left over is that voice
+                    pending, self.heard_myself = b"", False
 
     async def on_event(self, event: Event) -> None:
         if event.kind == "start":
@@ -154,6 +167,8 @@ class App:
         if outcome.cancelled:
             print("  … you kept talking, dropped what was waiting")
             failed = "you kept talking, dropped what was waiting for silence"
+        elif outcome.steps and not is_ok(outcome.answer):
+            print(f"  ✗ {outcome.answer}")
         elif not outcome.steps and not failed:
             print(f"  · no action ({outcome.answer or 'nothing to do'})")
             failed = "unfinished, or not a request (the model chose wait)" if outcome.answer == "WAIT" else f"the model only answered: {outcome.answer or 'nothing'}"
@@ -161,6 +176,30 @@ class App:
         if record["voice_end_to_action_ms"] is not None:
             print(f"  ⏱ action started {record['voice_end_to_action_ms']} ms after you stopped "
                   f"(transcribe {record['stt_ms']} ms, model {record['llm_ms']} ms)")
+        if self.voice and not outcome.cancelled and outcome.answer != "WAIT" and not is_ok(outcome.answer):
+            await self.say(outcome.answer)
+
+    async def say(self, sentence: str) -> None:
+        """A failure or a question, out loud. The microphone is ignored meanwhile, or it would hear itself.
+
+        The audio loop stands still while this runs (it waits for this task), so the microphone's
+        chunks pile up in the queue. They hold this voice and are thrown away: in the first live run
+        every spoken answer came back as the next request.
+        """
+        assert self.voice
+        self.speaking = True
+        try:
+            spoke = await self.voice.say(sentence)
+            print(f"  🔈 {spoke}")
+            if self.runlog:
+                self.runlog.note(f"**Spoken:** {sentence} ({spoke})")
+            await asyncio.sleep(0.25)  # the room and the speaker are a little behind
+        finally:
+            while self.queue and not self.queue.empty():
+                self.queue.get_nowait()
+            self.heard_myself = True
+            self.endpointer.reset()
+            self.speaking = False
 
     def record(self, text: str, event: Event, heard_at: float, stt_ms: float, outcome: Outcome, first_action: list[float], no_action: str) -> dict:
         record = {
@@ -184,6 +223,11 @@ class App:
         if self.runlog:
             self.runlog.add(record)
         return record
+
+
+def is_ok(answer: str) -> bool:
+    """The model answers OK when the results show that the request worked. Then there is nothing to say."""
+    return answer.strip(" .!").lower() in {"", "ok", "okay", "done"}
 
 
 def start_mute_key(app: App, loop: asyncio.AbstractEventLoop):
@@ -216,13 +260,14 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--say", nargs="+", metavar="SENTENCE", help="speak these with the macOS voice instead of using the microphone")
     parser.add_argument("--dry-run", action="store_true", help="do not touch the desktop")
+    parser.add_argument("--no-voice", action="store_true", help="never speak, not even when something failed")
     args = parser.parse_args()
 
     load_dotenv(ROOT / ".env")  # a value given on the command line wins over .env
     fast_ms, safe_ms = int(os.getenv("FAST_SILENCE_MS", "300")), int(os.getenv("SAFE_SILENCE_MS", "700"))
 
     async with Desktop() as real:
-        desktop = DryDesktop(real.installed_names()) if args.dry_run else real
+        desktop = DryDesktop(real.installed_names(), real) if args.dry_run else real
         ears = Transcriber()
         await ears.start()
         brain = Brain(desktop, real.installed_names())  # type: ignore[arg-type]
@@ -242,9 +287,15 @@ async def main() -> None:
             "hearing": f"Parakeet Unified, acts after {fast_ms} ms of silence, risky actions after {safe_ms} ms",
             "input": "macOS voice (--say)" if args.say else "microphone",
             "desktop": "dry run, nothing is touched" if args.dry_run else "real",
+            "voice": "off" if args.no_voice or args.say else f"Kokoro-82M {os.getenv('TTS_VOICE', 'af_heart')}, only for failures and questions",
         })
         print(f"Log of this run: {runlog.path.relative_to(ROOT)}")
-        app = App(ears, brain, fast_ms, safe_ms, runlog)
+        voice = None if args.no_voice or args.say else Voice()
+        if voice:
+            warming = voice.start()  # about 2 s, in the background: the macOS voice fills in until then
+            warming.add_done_callback(lambda f: print(f"  (voice failed to load: {f.exception()}. Using the macOS voice.)" if f.exception()
+                                                      else f"  (voice ready: Kokoro {voice.name}, {voice.ready_ms:.0f} ms to load)"))
+        app = App(ears, brain, fast_ms, safe_ms, runlog, voice)
         queue: asyncio.Queue = asyncio.Queue()
         runner = asyncio.create_task(app.run(queue))
         listener = None
@@ -265,6 +316,8 @@ async def main() -> None:
             runner.cancel()
             if listener:
                 listener.stop()
+            if voice:
+                voice.close()
             await ears.close()
             runlog.close()
         timed = [r["voice_end_to_action_ms"] for r in app.results if r["voice_end_to_action_ms"] is not None]
