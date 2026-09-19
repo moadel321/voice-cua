@@ -1,8 +1,10 @@
 """The brain: one fast cloud model picks the tool. Default is qwen-3.8-27b on Cerebras.
 
 Any OpenAI-compatible endpoint works (Cerebras, Groq, LM Studio), set by LLM_BASE_URL,
-LLM_API_KEY and LLM_MODEL. Thinking is switched off with reasoning_effort "none", which
-Cerebras, Groq and LM Studio all accept for Qwen 3.8.
+LLM_API_KEY and LLM_MODEL. LLM_REASONING_EFFORT is "low" by default: one short sentence of
+thinking. On Cerebras that costs about 20 ms, and with "none" the model wrote "Opened Chrome."
+without calling open_app for 7 of 12 test sentences. Set it to "none" for a host that is slow
+at writing tokens.
 
 The safe lane lives here too. The app acts on a guess that you stopped talking, so:
   harmless actions (open or switch app, switch tab, new tab, scroll, look) run at once;
@@ -39,11 +41,23 @@ ALIASES = {"command": "cmd", "control": "ctrl", "alt": "option", "opt": "option"
 
 LOCAL_NOTE = """
 The request below comes from live speech recognition. It can hold small mistakes, and it can be cut off in the middle of a sentence.
-If it is clearly unfinished ("can you", "open the"), or it is not a request to you at all, call no tool and answer with the single word WAIT.
-Nothing you write is spoken. After acting, answer with two or three words.
+If it is clearly unfinished ("can you", "open the"), or it is not a request to you at all, call the wait tool.
+You can only change anything by calling a tool. Words alone do nothing, so never write that something was opened, closed or done unless a tool result shows it.
+Nothing you write is spoken. After a tool result, answer with two or three words.
 """
 
-CHAT_TOOLS = [{"type": "function", "function": {k: t[k] for k in ("name", "description", "parameters", "strict")}} for t in TOOLS]
+# The first turn must call a tool, so that a text-only "Opened Chrome." cannot happen even with
+# thinking off.
+# wait is the way out for half sentences and for speech that is not meant for the Mac.
+WAIT = "wait"
+WAIT_TOOL = {"type": "function", "function": {
+    "name": WAIT,
+    "description": "Call this when the request is clearly unfinished or is not a request to you at all. Does nothing.",
+    "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    "strict": True,
+}}
+
+CHAT_TOOLS = [*({"type": "function", "function": {k: t[k] for k in ("name", "description", "parameters", "strict")}} for t in TOOLS), WAIT_TOOL]
 
 
 def is_safe(name: str, args: dict) -> bool:
@@ -88,6 +102,7 @@ class Brain:
     def __init__(self, desktop: Desktop, installed_apps: list[str]) -> None:
         self.desktop = desktop
         self.model = os.getenv("LLM_MODEL", "qwen-3.8-27b")
+        self.effort = os.getenv("LLM_REASONING_EFFORT", "low")
         self.client = AsyncOpenAI(
             base_url=os.getenv("LLM_BASE_URL", "https://api.cerebras.ai/v1"),
             api_key=os.getenv("LLM_API_KEY") or "missing",
@@ -107,15 +122,16 @@ class Brain:
         return (time.perf_counter() - started) * 1000
 
     async def _ask(self, turn: list[dict]):
+        first = turn[-1]["role"] == "user"
         return await self.client.chat.completions.create(
             model=self.model,
             messages=[{"role": "system", "content": self.system}, *(m for past in self.history for m in past), *turn],
             tools=CHAT_TOOLS,
-            tool_choice="auto",
+            tool_choice="required" if first else "auto",
             parallel_tool_calls=True,
             temperature=0,
-            max_completion_tokens=300,
-            extra_body={"reasoning_effort": "none"},
+            max_completion_tokens=600,  # the thinking counts too
+            extra_body={"reasoning_effort": self.effort},
         )
 
     async def handle(self, text: str, gate: Gate) -> Outcome:
@@ -127,8 +143,8 @@ class Brain:
             llm_ms = (time.perf_counter() - started) * 1000
             outcome.llm_ms_first = outcome.llm_ms_first or llm_ms
             calls = message.tool_calls or []
-            if not calls:
-                outcome.answer = (message.content or "").strip()
+            if not calls or any(c.function.name == WAIT for c in calls):
+                outcome.answer = "WAIT" if calls else (message.content or "").strip()
                 break
             turn.append({"role": "assistant", "content": message.content or "", "tool_calls": [c.model_dump() for c in calls]})
             again = False

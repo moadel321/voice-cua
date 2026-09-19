@@ -4,7 +4,10 @@ actions may run on that guess. No microphone, model or desktop involved.
 
 from __future__ import annotations
 
-from local.brain import clean_args, is_safe
+import asyncio
+from types import SimpleNamespace
+
+from local.brain import Brain, clean_args, is_safe
 from local.ears import CHUNK_MS, Endpointer
 
 CHUNK = b"\0" * 1024
@@ -92,3 +95,57 @@ def test_the_string_null_from_some_servers_becomes_a_real_empty_value():
     assert clean_args('{"keys": ["cmd", "w"], "app": "null"}') == {"keys": ["cmd", "w"], "app": None}
     assert clean_args('{"name": "Google Chrome", "url": ""}') == {"name": "Google Chrome", "url": None}
     assert clean_args("") == {}
+
+
+class FakeModel:
+    """Stands in for the chat endpoint: answers each request with the next scripted message."""
+
+    def __init__(self, *messages) -> None:
+        self.messages, self.requests = list(messages), []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    async def create(self, **request):
+        self.requests.append(request)
+        return SimpleNamespace(choices=[SimpleNamespace(message=self.messages.pop(0))])
+
+
+class FakeDesktop:
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+
+    async def dispatch(self, name, args):
+        self.ran.append(name)
+        return {"ok": True}, 0.0
+
+
+def call(name: str, arguments: str = "{}"):
+    function = SimpleNamespace(name=name, arguments=arguments)
+    return SimpleNamespace(id="c1", function=function, model_dump=lambda: {"id": "c1", "type": "function", "function": {"name": name, "arguments": arguments}})
+
+
+def ask(brain: Brain, text: str):
+    async def gate(safe: bool) -> bool:
+        return True
+
+    return asyncio.run(brain.handle(text, gate))
+
+
+def test_the_first_turn_must_call_a_tool_and_later_turns_may_answer():
+    # With "auto" the model wrote "Opened Chrome." and called nothing.
+    desktop = FakeDesktop()
+    brain = Brain(desktop, ["Google Chrome"])  # type: ignore[arg-type]
+    brain.client = FakeModel(
+        SimpleNamespace(content="", tool_calls=[call("find_elements", '{"query": "Send", "role": null, "app": null}')]),
+        SimpleNamespace(content="Not found.", tool_calls=None),
+    )
+    outcome = ask(brain, "Click the Send button")
+    assert [r["tool_choice"] for r in brain.client.requests] == ["required", "auto"]
+    assert desktop.ran == ["find_elements"] and outcome.answer == "Not found."
+
+
+def test_half_a_sentence_runs_nothing_and_leaves_no_history():
+    desktop = FakeDesktop()
+    brain = Brain(desktop, ["Google Chrome"])  # type: ignore[arg-type]
+    brain.client = FakeModel(SimpleNamespace(content="", tool_calls=[call("wait"), call("hotkey", '{"keys": ["cmd", "w"], "app": null}')]))
+    outcome = ask(brain, "Open the")
+    assert desktop.ran == [] and outcome.answer == "WAIT" and brain.history == []
