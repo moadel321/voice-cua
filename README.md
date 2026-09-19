@@ -84,6 +84,8 @@ Try it without a microphone and without touching the desktop:
 uv run python -m local.app --dry-run --say "Open Google Chrome" "Close this window"
 ```
 
+Every launch writes one file in `logs/runs/`, named by its start time. For each thing it heard it holds the text, the timings, what the model thought, and the action it chose or why there was none. The same records go to `logs/local_events.jsonl` as one line each.
+
 ## Check it
 
 ```bash

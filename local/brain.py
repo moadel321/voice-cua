@@ -70,6 +70,12 @@ def is_safe(name: str, args: dict) -> bool:
     return False
 
 
+def thinking(message) -> str:
+    """The reasoning text. It is outside the OpenAI schema: "reasoning" on Cerebras and Groq."""
+    extra = getattr(message, "model_extra", None) or {}
+    return (extra.get("reasoning") or extra.get("reasoning_content") or "").strip()
+
+
 def clean_args(raw: str) -> dict:
     """Some servers write the string "null" for an empty optional field."""
     args = json.loads(raw or "{}")
@@ -93,6 +99,7 @@ class Outcome:
     answer: str = ""
     cancelled: bool = False
     llm_ms_first: float = 0.0
+    reasoning: list[str] = field(default_factory=list)  # one entry per model call, for the run log
 
 
 Gate = Callable[[bool], Awaitable[bool]]  # gate(is_safe) -> may this action run now?
@@ -142,6 +149,7 @@ class Brain:
             message = (await self._ask(turn)).choices[0].message
             llm_ms = (time.perf_counter() - started) * 1000
             outcome.llm_ms_first = outcome.llm_ms_first or llm_ms
+            outcome.reasoning.append(thinking(message))
             calls = message.tool_calls or []
             if not calls or any(c.function.name == WAIT for c in calls):
                 outcome.answer = "WAIT" if calls else (message.content or "").strip()

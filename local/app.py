@@ -27,10 +27,12 @@ from pysilero_vad import SileroVoiceActivityDetector
 
 from local.brain import Brain, Outcome
 from local.ears import CHUNK, Endpointer, Event, Transcriber, microphone, wav_file
+from local.runlog import RunLog
 from server.desktop import Desktop
 
 ROOT = Path(__file__).resolve().parent.parent
-LOG = ROOT / "logs" / "local_events.jsonl"
+LOG = ROOT / "logs" / "local_events.jsonl"  # every launch, one line per thing heard
+RUNS = ROOT / "logs" / "runs"  # one readable file per launch
 
 
 class DryDesktop:
@@ -55,8 +57,8 @@ def synthesize(sentence: str) -> bytes:
 
 
 class App:
-    def __init__(self, ears: Transcriber, brain: Brain, fast_ms: int, safe_ms: int) -> None:
-        self.ears, self.brain = ears, brain
+    def __init__(self, ears: Transcriber, brain: Brain, fast_ms: int, safe_ms: int, runlog: RunLog | None = None) -> None:
+        self.ears, self.brain, self.runlog = ears, brain, runlog
         self.endpointer = Endpointer(fast_ms=fast_ms, safe_ms=safe_ms)
         self.vad = SileroVoiceActivityDetector()
         self.muted = False
@@ -134,11 +136,15 @@ class App:
             self.acting = allowed
             return allowed
 
+        outcome, failed = Outcome(), ""
         try:
-            outcome: Outcome = await self.brain.handle(request, gate)
+            outcome = await self.brain.handle(request, gate)
+        except asyncio.CancelledError:
+            self.record(text, event, heard_at, stt_ms, outcome, first_action, "you kept talking, dropped while asking the model")
+            raise
         except Exception as err:  # a cloud hiccup must not kill the listener
             print(f"  ✗ model call failed: {err}")
-            return
+            failed = f"model call failed: {err}"
         finally:
             self.acting = False
         for step in outcome.steps:
@@ -147,26 +153,37 @@ class App:
             self.done_in_sentence.append(f"{step.tool} {json.dumps(step.args)}")
         if outcome.cancelled:
             print("  … you kept talking, dropped what was waiting")
-        elif not outcome.steps:
+            failed = "you kept talking, dropped what was waiting for silence"
+        elif not outcome.steps and not failed:
             print(f"  · no action ({outcome.answer or 'nothing to do'})")
+            failed = "unfinished, or not a request (the model chose wait)" if outcome.answer == "WAIT" else f"the model only answered: {outcome.answer or 'nothing'}"
+        record = self.record(text, event, heard_at, stt_ms, outcome, first_action, failed)
+        if record["voice_end_to_action_ms"] is not None:
+            print(f"  ⏱ action started {record['voice_end_to_action_ms']} ms after you stopped "
+                  f"(transcribe {record['stt_ms']} ms, model {record['llm_ms']} ms)")
+
+    def record(self, text: str, event: Event, heard_at: float, stt_ms: float, outcome: Outcome, first_action: list[float], no_action: str) -> dict:
         record = {
             "ts": time.time(),
             "text": text,
+            "already_done": list(self.done_in_sentence[: len(self.done_in_sentence) - len(outcome.steps)]),
             "silence_before_work_ms": round((heard_at - event.speech_end) * 1000 - stt_ms),
             "stt_ms": round(stt_ms),
             "llm_ms": round(outcome.llm_ms_first),
             "voice_end_to_action_ms": round((first_action[0] - event.speech_end) * 1000) if first_action else None,
-            "steps": [{"tool": s.tool, "args": s.args, "safe": s.safe, "wait_ms": round(s.wait_ms), "tool_ms": round(s.tool_ms)} for s in outcome.steps],
+            "reasoning": outcome.reasoning,
+            "steps": [{"tool": s.tool, "args": s.args, "result": s.result, "safe": s.safe, "llm_ms": round(s.llm_ms), "wait_ms": round(s.wait_ms), "tool_ms": round(s.tool_ms)} for s in outcome.steps],
             "cancelled": outcome.cancelled,
             "answer": outcome.answer,
+            "no_action": no_action,
         }
-        if record["voice_end_to_action_ms"] is not None:
-            print(f"  ⏱ action started {record['voice_end_to_action_ms']} ms after you stopped "
-                  f"(transcribe {record['stt_ms']} ms, model {record['llm_ms']} ms)")
         self.results.append(record)
         LOG.parent.mkdir(parents=True, exist_ok=True)
         with LOG.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if self.runlog:
+            self.runlog.add(record)
+        return record
 
 
 def start_mute_key(app: App, loop: asyncio.AbstractEventLoop):
@@ -220,7 +237,14 @@ async def main() -> None:
         print(f"Acts after {fast_ms} ms of silence. Risky actions wait for {safe_ms} ms."
               + ("  DRY RUN: nothing on the desktop is touched." if args.dry_run else ""))
 
-        app = App(ears, brain, fast_ms, safe_ms)
+        runlog = RunLog(RUNS, {
+            "model": f"{brain.model} at {brain.client.base_url}, reasoning effort {brain.effort}",
+            "hearing": f"Parakeet Unified, acts after {fast_ms} ms of silence, risky actions after {safe_ms} ms",
+            "input": "macOS voice (--say)" if args.say else "microphone",
+            "desktop": "dry run, nothing is touched" if args.dry_run else "real",
+        })
+        print(f"Log of this run: {runlog.path.relative_to(ROOT)}")
+        app = App(ears, brain, fast_ms, safe_ms, runlog)
         queue: asyncio.Queue = asyncio.Queue()
         runner = asyncio.create_task(app.run(queue))
         listener = None
@@ -242,6 +266,7 @@ async def main() -> None:
             if listener:
                 listener.stop()
             await ears.close()
+            runlog.close()
         timed = [r["voice_end_to_action_ms"] for r in app.results if r["voice_end_to_action_ms"] is not None]
         if timed:
             timed.sort()

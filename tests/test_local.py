@@ -149,3 +149,26 @@ def test_half_a_sentence_runs_nothing_and_leaves_no_history():
     brain.client = FakeModel(SimpleNamespace(content="", tool_calls=[call("wait"), call("hotkey", '{"keys": ["cmd", "w"], "app": null}')]))
     outcome = ask(brain, "Open the")
     assert desktop.ran == [] and outcome.answer == "WAIT" and brain.history == []
+
+
+def test_a_launch_writes_one_readable_file_with_the_whole_chain(tmp_path):
+    from local.runlog import RunLog
+
+    log = RunLog(tmp_path, {"model": "fake"})
+    base = {"ts": 0.0, "already_done": [], "silence_before_work_ms": 300, "stt_ms": 50, "cancelled": False}
+    step = {"tool": "hotkey", "args": {"keys": ["cmd", "w"]}, "result": {"ok": True}, "safe": False, "llm_ms": 400, "wait_ms": 120, "tool_ms": 8}
+    log.add({**base, "text": "Close this window.", "llm_ms": 400, "voice_end_to_action_ms": 870, "reasoning": ["Close means\ncmd+w."], "steps": [step], "answer": "", "no_action": ""})
+    log.add({**base, "text": "Open the", "llm_ms": 380, "voice_end_to_action_ms": None, "reasoning": [""], "steps": [], "answer": "WAIT", "no_action": "unfinished"})
+    log.close()
+    text = log.path.read_text()
+    assert len(list(tmp_path.iterdir())) == 1
+    assert '## 1 ·' in text and '"Close this window."' in text and "**Thinking:** Close means cmd+w." in text
+    assert '**Action:** `hotkey {"keys": ["cmd", "w"]}` (risky, waited 120 ms for silence' in text
+    assert "**No action:** unfinished" in text and "| 50 ms | 300 ms | 380 ms | – |" in text
+    assert "heard: 2, acted on: 1, no action: 1" in text and "median 870 ms" in text
+
+
+def test_the_reasoning_of_every_model_call_is_kept_for_the_log():
+    brain = Brain(FakeDesktop(), ["Google Chrome"])  # type: ignore[arg-type]
+    brain.client = FakeModel(SimpleNamespace(content="", tool_calls=[call("scroll", '{"direction": "down"}')], model_extra={"reasoning": " Scroll it. "}))
+    assert ask(brain, "Scroll down").reasoning == ["Scroll it."]
