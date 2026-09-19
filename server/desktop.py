@@ -211,6 +211,12 @@ def _tool(name: str, description: str, properties: dict[str, dict]) -> dict:
 
 _STR = {"type": "string"}
 _OPT_STR = {"type": ["string", "null"]}
+# One call instead of two: a backend round trip costs about 0.8 s, so "new tab in Chrome"
+# must not be switch_to_app followed by hotkey.
+_APP = {
+    "type": ["string", "null"],
+    "description": "App to bring to the front first, when the user named one. null means the app already in front.",
+}
 
 TOOLS: list[dict] = [
     _tool(
@@ -226,41 +232,47 @@ TOOLS: list[dict] = [
         "full screen [ctrl,cmd,f], undo [cmd,z], address bar [cmd,l]. "
         "The result says the keys were sent and gives the front window title before and after, "
         "which is how you check that a tab or window really changed.",
-        {"keys": {"type": "array", "items": _STR}},
+        {"keys": {"type": "array", "items": _STR}, "app": _APP},
     ),
     _tool(
         "press_key",
         "Press one key in the frontmost app: return, tab, escape, space, delete, up, down, left, right, "
         "pageup, pagedown, home, end, or a letter or digit.",
-        {"key": _STR},
+        {"key": _STR, "app": _APP},
     ),
-    _tool("type_text", "Type text into the focused field of the frontmost app.", {"text": _STR}),
+    _tool("type_text", "Type text into the focused field of the frontmost app.", {"text": _STR, "app": _APP}),
     _tool(
         "scroll",
         "Scroll the frontmost window.",
         {
             "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
             "pages": {"type": ["integer", "null"], "description": "How many pages. Default 1."},
+            "app": _APP,
         },
     ),
     _tool(
         "menu",
         "Choose an item from the frontmost app's menu bar, e.g. [File, New Window].",
-        {"path": {"type": "array", "items": _STR}},
+        {"path": {"type": "array", "items": _STR}, "app": _APP},
     ),
     _tool(
         "find_elements",
         "List controls in the frontmost window. query keeps rows whose label contains it, empty string keeps all. "
         "role keeps one kind and numbers the rows left to right with position, so use role tab to list browser "
         "tabs in order. Returns ids for click_element.",
-        {"query": _STR, "role": {"type": ["string", "null"], "enum": [*ROLES, None]}},
+        {"query": _STR, "role": {"type": ["string", "null"], "enum": [*ROLES, None]}, "app": _APP},
     ),
     _tool(
         "click_element",
         "Click a control by the id returned from the latest find_elements call.",
         {"id": {"type": "integer"}, "double": {"type": ["boolean", "null"]}},
     ),
-    _tool("get_desktop_context", "The frontmost app and window title, and the running apps.", {}),
+    _tool(
+        "get_desktop_context",
+        "The frontmost app and window title, and the running apps. Only for when the user asks what is open "
+        "or in front. Never call it before acting: every other tool already targets the frontmost app.",
+        {},
+    ),
 ]
 
 
@@ -347,6 +359,16 @@ class Desktop:
     async def switch_to_app(self, name: str) -> dict:
         return await self.open_app(name)
 
+    async def _focus(self, app: str | None) -> dict | None:
+        """Bring the named app forward before acting. Returns an error result, or None when ready."""
+        if not app:
+            return None
+        front = frontmost_window(await self._windows(on_screen_only=True))
+        if front and _norm(app) in _norm(front.get("app_name", "")):
+            return None
+        result = await self.open_app(app)
+        return result if "error" in result else None
+
     async def _sent(self, before: dict | None) -> dict:
         """The driver can only say the keys went out. The window title shows what they did."""
         await asyncio.sleep(0.15)
@@ -354,7 +376,9 @@ class Desktop:
         title = lambda w: f"{w.get('app_name')}: {w.get('title')}" if w else None  # noqa: E731
         return {"sent": True, "window_before": title(before), "window_after": title(after)}
 
-    async def hotkey(self, keys: list[str]) -> dict:
+    async def hotkey(self, keys: list[str], app: str | None = None) -> dict:
+        if failed := await self._focus(app):
+            return failed
         windows = await self._windows(on_screen_only=True)
         before = frontmost_window(windows)
         refusal = guard_hotkey(keys, before, windows)
@@ -363,16 +387,22 @@ class Desktop:
         await self._call("hotkey", {"keys": keys, "scope": "desktop"})
         return await self._sent(before)
 
-    async def press_key(self, key: str) -> dict:
+    async def press_key(self, key: str, app: str | None = None) -> dict:
+        if failed := await self._focus(app):
+            return failed
         before = frontmost_window(await self._windows(on_screen_only=True))
         await self._call("press_key", {"key": key, "scope": "desktop"})
         return await self._sent(before)
 
-    async def type_text(self, text: str) -> dict:
+    async def type_text(self, text: str, app: str | None = None) -> dict:
+        if failed := await self._focus(app):
+            return failed
         await self._call("type_text", {"text": text, "scope": "desktop"})
         return {"ok": True}
 
-    async def scroll(self, direction: str, pages: int | None = None) -> dict:
+    async def scroll(self, direction: str, pages: int | None = None, app: str | None = None) -> dict:
+        if failed := await self._focus(app):
+            return failed
         front = await self._front()
         await self._call(
             "scroll",
@@ -386,12 +416,16 @@ class Desktop:
         )
         return {"ok": True}
 
-    async def menu(self, path: list[str]) -> dict:
+    async def menu(self, path: list[str], app: str | None = None) -> dict:
+        if failed := await self._focus(app):
+            return failed
         front = await self._front()
         await self._call("invoke_menu", {"pid": front["pid"], "window_id": front["window_id"], "path": path})
         return {"ok": True}
 
-    async def find_elements(self, query: str, role: str | None = None) -> dict:
+    async def find_elements(self, query: str, role: str | None = None, app: str | None = None) -> dict:
+        if failed := await self._focus(app):
+            return failed
         front = await self._front()
         args: dict[str, Any] = {"pid": front["pid"], "window_id": front["window_id"], "include_screenshot": False}
         if query.strip() and not role:  # with a role the full list is needed to number the rows

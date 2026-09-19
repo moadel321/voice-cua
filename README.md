@@ -91,6 +91,22 @@ Shortcuts land at once. Clicks are slow inside the driver (cua issue #3928), so 
 - `find_elements` with role `tab` lists the browser's own tabs left to right and marks the active one. Radio buttons inside the page (YouTube's filter chips) are left out.
 - What it cannot do: anything that is not in the accessibility tree, such as canvas apps, games, video, or reading page content in detail. There are no screenshots in this version.
 
+## Where the time goes (measured 2026-09-19)
+
+| Stage | Time | Can it be tuned? |
+|---|---|---|
+| GPT-Live notices you stopped and hands the request to the backend | 0.9-2.1 s on the same synthesized clip, 1.5-2.7 s on real speech | No setting exists. A more eager prompt made no difference |
+| The backend model picks the tool | 0.35-0.7 s | `priority` tier was accepted but was not faster |
+| Every extra tool step | about 0.8 s | Yes: tools take an `app`, so "new tab in Chrome" is one step, not two |
+| The Mac action | shortcut 0.05 s, switch app 0.2 s, click about 1.5 s | Shortcuts are preferred |
+| Network from Cairo to OpenAI's edge | 0.02 s | Not a factor |
+
+Measure a change with synthesized speech, nothing on the desktop is touched:
+
+```bash
+uv run python scripts/voice_bench.py --runs 3
+```
+
 Check a prompt change without touching the desktop:
 
 ```bash
