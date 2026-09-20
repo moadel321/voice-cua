@@ -12,7 +12,7 @@ GPT-Live-1 listens and answers by voice, `gpt-5.6-luna` picks the action, and
 4. The backend's tool calls reach this server over a sideband WebSocket. The server runs them through `cua-driver` and returns the results.
 5. GPT-Live says a few words back, only after the result is in.
 
-The backend sees ten tools: `open_app`, `switch_to_app`, `hotkey`, `press_key`, `type_text`, `scroll`, `menu`, `find_elements`, `click_element`, `get_desktop_context`. It works from the accessibility tree, never screenshots. Force quit, drag, clipboard and browser automation are not exposed.
+The backend exposes desktop tools including: `open_app`, `switch_to_app`, `hotkey`, `press_key`, `type_text`, `scroll`, `menu`, `find_elements`, `click_element`, `select_tab`, `play_media`, `get_desktop_context`. It works from the accessibility tree, never screenshots. Drag, clipboard and browser automation are not exposed.
 
 ## Setup (once)
 
@@ -60,7 +60,7 @@ Built for speed: nothing waits for a cloud model to decide that you stopped talk
 | Hear | NVIDIA Parakeet Unified 0.6B (CoreML), the copy VoiceInk already keeps in `~/Library/Application Support/FluidAudio/Models`. Nothing is downloaded | this Mac, Neural Engine, through the Swift helper in `ears/` |
 | Notice you stopped | Silero voice-activity model plus two timers (`FAST_SILENCE_MS`, `SAFE_SILENCE_MS`) | this Mac |
 | Decide | `qwen-3.8-27b` with thinking off | Cerebras (or Groq, or LM Studio: three lines in `.env`) |
-| Act | cua-driver, the same ten tools as the GPT-Live version | this Mac |
+| Act | cua-driver, the shared desktop tools | this Mac |
 
 Safe lane: work starts after 300 ms of silence. Harmless actions (open or switch app, tab number, new tab, scroll) run at once. Anything that could lose work (close, quit, type, click, any other shortcut) waits until the silence reaches 700 ms, and is dropped if you start talking again. The model also answers WAIT for a sentence that is clearly unfinished.
 
@@ -76,7 +76,7 @@ Put your Cerebras key after `LLM_API_KEY=` in `.env`, then:
 uv run python -m local.app
 ```
 
-Just talk. Tap Right Option to mute. It stays silent when a request worked, and says one short sentence when something failed or it has to ask (`--no-voice` keeps it silent). The terminal shows what it heard and did.
+Just talk. Tap Right Option to mute. Routine action acknowledgments stay silent. Answers to questions, failures, and requests for clarification are spoken (`--no-voice` keeps it silent). The terminal shows what it heard and did.
 
 The voice is Kokoro-82M through MLX, from the Hugging Face cache (`prince-canuma/Kokoro-82M`, nothing is downloaded at run time). It loads in about 3 s in the background and then needs about 100 ms before the first sound. `TTS_VOICE` (default `af_heart`) and `TTS_SPEED` (default `1.1`) in `.env` change it. Until it is loaded, or if it fails, the macOS voice speaks.
 
@@ -110,6 +110,29 @@ uv run python scripts/bench.py
 
 Latency per voice request from `logs/events.jsonl`: end of speech to tool call, to action done, to the spoken reply.
 
+## Regression checks and outcome reporting
+
+```bash
+uv run python scripts/replay_local.py
+```
+
+This calls the configured local-version LLM with synthetic UI fixtures. It never connects to
+cua-driver or uses the microphone, but it does incur model API usage. It covers missing targets,
+existing and ambiguous tabs, corrections, repeated clicks, playback, and spoken information.
+Use `--case weather_answer` for one case; results go to `logs/replays/latest.json`.
+It requires the development dependencies installed by `uv sync`.
+
+- A nonempty search with no matching controls returns an empty list. An explicitly empty query lists controls. Arabic and other Unicode labels remain searchable.
+- Click IDs belong to the latest lookup, expire after 30 seconds, and are invalidated by a new request or action. Clicks refresh the target and reject changed window context.
+- `select_tab` searches existing tabs across the app's windows. Multiple matches ask for clarification; a miss never creates a page.
+- `play_media` requires an identifiable Play/Pause control. It never guesses Space from a page title; an explicit keyboard request still works. Unsupported or localized controls may need clarification.
+- Local replies use separate execution status and reply purpose. Routine action acknowledgments are silent; explicit English questions and read requests can produce spoken information. This speech guard is not a general multilingual intent parser.
+- `completed` means the implemented tool-specific checks passed (such as app activation or selected tab). Generic clicks and navigation can remain `unverified`; driver acceptance is not task completion. A Pause control is a playback UI indicator, not an audio/video measurement.
+- Run logs distinguish first-tool start, last-tool return, and verified completion. The legacy JSON field `voice_end_to_action_ms` is retained as a first-tool-start measurement; it includes lookups and is not total task latency.
+
+The local microphone is still ignored while TTS speaks; these changes do not implement voice interruption.
+Unit tests verify controller safeguards, and model replays test decisions with fake UI state. Neither proves success on a real desktop.
+
 ## Measured on this Mac (cua-driver 0.28.2, macOS 27)
 
 | Step | Time |
@@ -125,7 +148,7 @@ Shortcuts land at once. Clicks are slow inside the driver (cua issue #3928), so 
 ## How the control layer works
 
 - The backend model never sees the screen. It gets text only: the front app and window title, the running apps, and, when it asks, a list of controls from the front window's accessibility tree (role, label, position).
-- It acts through ten tools. Keys, typing, scrolling and menus go to whatever app is in front. Clicks go to a control it found first with `find_elements`.
+- It acts through desktop tools. Keys, typing, scrolling and menus go to whatever app is in front. Clicks go to a control it found first with `find_elements`.
 - A shortcut result carries the window title before and after, so the model can tell that a tab or window really changed instead of assuming it.
 - `find_elements` with role `tab` lists the browser's own tabs left to right and marks the active one. Radio buttons inside the page (YouTube's filter chips) are left out.
 - What it cannot do: anything that is not in the accessibility tree, such as canvas apps, games, video, or reading page content in detail. There are no screenshots in this version.

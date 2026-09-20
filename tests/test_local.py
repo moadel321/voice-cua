@@ -5,6 +5,7 @@ actions may run on that guess. No microphone, model or desktop involved (the bra
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 from local.brain import Brain, clean_args, is_safe
@@ -115,14 +116,21 @@ class FakeDesktop:
     def __init__(self) -> None:
         self.ran: list[str] = []
 
+    def begin_request(self):
+        pass
+
     async def dispatch(self, name, args):
         self.ran.append(name)
-        return {"ok": True}, 0.0
+        return {"ok": True, "verified": True}, 0.0
 
 
 def call(name: str, arguments: str = "{}"):
     function = SimpleNamespace(name=name, arguments=arguments)
     return SimpleNamespace(id="c1", function=function, model_dump=lambda: {"id": "c1", "type": "function", "function": {"name": name, "arguments": arguments}})
+
+
+def finished(kind: str, message: str = ""):
+    return SimpleNamespace(content="", tool_calls=[call("finish", json.dumps({"kind": kind, "message": message}))])
 
 
 def ask(brain: Brain, text: str):
@@ -132,16 +140,16 @@ def ask(brain: Brain, text: str):
     return asyncio.run(brain.handle(text, gate))
 
 
-def test_the_first_turn_must_call_a_tool_and_later_turns_may_answer():
+def test_a_request_ends_with_a_structured_reply():
     # With "auto" the model wrote "Opened Chrome." and called nothing.
     desktop = FakeDesktop()
     brain = Brain(desktop, ["Google Chrome"])  # type: ignore[arg-type]
     brain.client = FakeModel(
         SimpleNamespace(content="", tool_calls=[call("find_elements", '{"query": "Send", "role": null, "app": null}')]),
-        SimpleNamespace(content="Not found.", tool_calls=None),
+        finished("failure", "Not found."),
     )
     outcome = ask(brain, "Click the Send button")
-    assert [r["tool_choice"] for r in brain.client.requests] == ["required", "auto"]
+    assert [r["tool_choice"] for r in brain.client.requests] == ["required", "required"]
     assert desktop.ran == ["find_elements"] and outcome.answer == "Not found."
 
 
@@ -174,7 +182,7 @@ def test_the_reasoning_of_every_model_call_is_kept_for_the_log():
     brain = Brain(FakeDesktop(), ["Google Chrome"])  # type: ignore[arg-type]
     brain.client = FakeModel(
         SimpleNamespace(content="", tool_calls=[call("scroll", '{"direction": "down"}')], model_extra={"reasoning": " Scroll it. "}),
-        SimpleNamespace(content="OK", tool_calls=None),
+        finished("action", ""),
     )
     assert ask(brain, "Scroll down").reasoning == ["Scroll it.", ""]
 
@@ -187,12 +195,12 @@ def test_the_model_sees_every_result_so_it_can_report_a_failure_or_take_the_next
     brain.client = FakeModel(
         SimpleNamespace(content="", tool_calls=[call("hotkey", '{"keys": ["cmd", "q"], "app": null}')]),
         SimpleNamespace(content="", tool_calls=[call("open_app", '{"name": "Notes", "url": null}')]),
-        SimpleNamespace(content="OK", tool_calls=None),
+        finished("action", ""),
     )
     outcome = ask(brain, "Quit this, then open Notes")
-    assert desktop.ran == ["hotkey", "open_app"] and outcome.answer == "OK"
+    assert desktop.ran == ["hotkey", "open_app"] and outcome.status == "completed" and not outcome.should_speak
     assert brain.client.requests[1]["messages"][-1]["role"] == "tool"
-    assert brain.history[-1][-1] == {"role": "assistant", "content": "OK"}
+    assert json.loads(brain.history[-1][-1]["content"])["status"] == "completed"
 
 
 def test_a_refused_forced_tool_call_is_asked_again_as_a_free_answer():
@@ -209,7 +217,7 @@ def test_a_refused_forced_tool_call_is_asked_again_as_a_free_answer():
             return await super().create(**request)
 
     brain = Brain(FakeDesktop(), ["Notes"])  # type: ignore[arg-type]
-    brain.client = Refusing(SimpleNamespace(content="Which one did you mean?", tool_calls=None))
+    brain.client = Refusing(finished("clarification", "Which one did you mean?"))
     outcome = ask(brain, "no no, it's not that one")
     assert [r["tool_choice"] for r in brain.client.requests] == ["required", "auto"]
     assert outcome.answer == "Which one did you mean?" and not outcome.steps

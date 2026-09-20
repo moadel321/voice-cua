@@ -59,8 +59,10 @@ class DriverError(Exception):
 
 
 def _norm(text: str) -> str:
-    text = unicodedata.normalize("NFKD", text or "").lower()
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", text)).strip()
+    text = unicodedata.normalize("NFKD", text or "").casefold()
+    # Strip combining marks, not non-Latin letters (Arabic labels are common).
+    text = "".join(c if c.isalnum() else " " for c in text if not unicodedata.combining(c))
+    return " ".join(text.split())
 
 
 def real_windows(windows: list[dict]) -> list[dict]:
@@ -157,7 +159,7 @@ def tab_strip(rows: list[dict]) -> list[dict]:
     return min(groups.values(), key=top)
 
 
-def compact_elements(elements: list[dict], query: str, role: str | None = None, fallback: bool = True) -> list[dict]:
+def compact_elements(elements: list[dict], query: str, role: str | None = None) -> list[dict]:
     """Keep the rows that match the query themselves, without menus and ancestors.
 
     With a role, rows keep their on-screen order and get a 1-based position, so
@@ -170,7 +172,8 @@ def compact_elements(elements: list[dict], query: str, role: str | None = None, 
     if role == "tab":
         rows = tab_strip(rows)
     hits = [e for e in rows if want and want in _norm(f"{e.get('label') or ''} {e.get('value') or ''}")]
-    keep = {id(e) for e in (hits or (rows if fallback or not want else []))}  # a query with no hit falls back to every row
+    # Only an explicitly empty query enumerates. A miss (even punctuation-only) stays a miss.
+    keep = {id(e) for e in (rows if not query.strip() else hits)}
     out = []
     for position, e in enumerate(rows, start=1):
         if id(e) not in keep:
@@ -285,8 +288,22 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "click_element",
-        "Click a control by the id returned from the latest find_elements call.",
+        "Click a control by its current lookup id. IDs expire after an action or a new request. "
+        "accepted means the click was sent, not that the requested view opened. Inspect the result.",
         {"id": {"type": "integer"}, "double": {"type": ["boolean", "null"]}},
+    ),
+    _tool(
+        "select_tab",
+        "Select an EXISTING browser tab by title across the app's windows. Never opens a URL. "
+        "One match is selected and checked; multiple matches need clarification. "
+        "Use find_elements with role tab after clarification to select a specific candidate.",
+        {"query": _STR, "app": _APP},
+    ),
+    _tool(
+        "play_media",
+        "Find an explicit Play control in the current window and check for its Pause state. "
+        "Does not send Space or guess a video from a page title. Ambiguous/missing controls need clarification.",
+        {"app": _APP},
     ),
     _tool(
         "get_dock",
@@ -302,8 +319,8 @@ TOOLS: list[dict] = [
     ),
     _tool(
         "get_desktop_context",
-        "The frontmost app and window title, and the running apps. Only for when the user asks what is open "
-        "or in front. Never call it before acting: every other tool already targets the frontmost app.",
+        "The frontmost app and window title, and running apps. Use for questions or resolving uncertain context. "
+        "A title alone does not prove media playback or that a particular control changed.",
         {},
     ),
 ]
@@ -324,6 +341,23 @@ class Desktop:
         self._installed: list[dict] = []
         self._found: dict[int, dict] = {}
         self._found_window: dict | None = None
+        self._next_id = 1
+
+    def begin_request(self) -> None:
+        """Keep history as context, never as permission to reuse an old click handle."""
+        self._found.clear()
+        self._found_window = None
+
+    def _remember(self, matches: list[dict], elements: list[dict], window: dict, role: str | None) -> list[dict]:
+        source = {e["element_index"]: e for e in elements}
+        out = []
+        for match in matches:
+            handle = self._next_id
+            self._next_id += 1
+            self._found[handle] = {"element": source[match["id"]], "window": window, "role": role,
+                                   "created": time.monotonic(), "before": elements}
+            out.append({**match, "id": handle, "window": window.get("title") or "", "window_id": window["window_id"]})
+        return out
 
     async def __aenter__(self) -> "Desktop":
         self._client = await Client(self._params).__aenter__()
@@ -387,7 +421,10 @@ class Desktop:
                 await asyncio.sleep(0.1)
         front_args = {"pid": pid, "window_id": window["window_id"]} if window else {"pid": pid}
         status = (await self._call("bring_to_front", front_args)).get("status")
-        return {"ok": True, "app": app["name"].strip("‎ "), "in_front": status == "activated"}
+        if status != "activated":
+            return {"error": "The app did not come to the front.", "app": app["name"].strip("‎ "), "in_front": False}
+        return {"ok": True, "app": app["name"].strip("‎ "), "in_front": True,
+                "verified": not bool(url), "verification": "app_activated" if not url else "navigation_unverified"}
 
     async def switch_to_app(self, name: str) -> dict:
         return await self.open_app(name)
@@ -463,52 +500,126 @@ class Desktop:
         await self._call("invoke_menu", {"pid": front["pid"], "window_id": front["window_id"], "path": path})
         return {"ok": True}
 
+    async def _elements(self, window: dict) -> list[dict]:
+        state = await self._call("get_window_state", {"pid": window["pid"], "window_id": window["window_id"], "include_screenshot": False})
+        return state.get("elements") or []
+
     async def find_elements(self, query: str | None, role: str | None = None, app: str | None = None) -> dict:
+        self.begin_request()
         if failed := await self._focus(app):
             return failed
-        query = query or ""  # models send null for "everything"
-        windows = await self._windows(on_screen_only=True)
+        query = query or ""
+        windows = await self._windows()
         front = frontmost_window(windows)
         if not front:
             raise DriverError("No window is in front right now.")
-        # An alert or dialog is a window of its own. "Don't Reopen" sat in one while only the main
-        # window was read, so the app's other windows are tried when the front one has no match.
-        others = [w for w in real_windows(windows) if w.get("pid") == front["pid"] and w["window_id"] != front["window_id"] and w.get("is_on_screen")]
-        trees: list[list[dict]] = []
+        others = [w for w in real_windows(windows) if w.get("pid") == front["pid"] and w["window_id"] != front["window_id"]
+                  and (role == "tab" or w.get("is_on_screen"))]
+        matches = []
         for window in [front, *others]:
-            # No query goes to the driver: it matches "Don't" against the curly "Don’t" and finds nothing.
-            state = await self._call("get_window_state", {"pid": window["pid"], "window_id": window["window_id"], "include_screenshot": False})
-            trees.append(state.get("elements") or [])
-            matches = compact_elements(trees[-1], query, role, fallback=False)
-            if matches:
+            elements = await self._elements(window)
+            rows = compact_elements(elements, query, role)
+            matches.extend(self._remember(rows, elements, window, role))
+            # Search dialogs on a miss, but enumerate tabs across ALL app windows.
+            if rows and role != "tab":
                 break
-        else:  # no match in any window: show every row of the front one
-            window, matches = front, compact_elements(trees[0], query, role)
-            trees.append(trees[0])
-        self._found = {e["element_index"]: e for e in trees[-1]}
-        self._found_window = window
-        return {"window": window.get("title") or window.get("app_name"), "matches": matches}
+        return {"window": front.get("title") or front.get("app_name"), "matches": matches,
+                "query": query, "status": "matched" if matches else "not_found"}
+
+    @staticmethod
+    def _same_control(element: dict, elements: list[dict]) -> dict | None:
+        """Use a fresh token/frame. Never reinterpret an old numeric tree index."""
+        candidates = [e for e in elements if e.get("role") == element.get("role")
+                      and e.get("label", "") == element.get("label", "")]
+        token = element.get("element_token")
+        exact = [e for e in candidates if token and e.get("element_token") == token]
+        if len(exact) == 1:
+            return exact[0]
+        # Tokens may change on a tree refresh. A unique named control in the same window is resolvable.
+        return candidates[0] if element.get("label") and len(candidates) == 1 else None
 
     async def click_element(self, id: int, double: bool | None = None) -> dict:
-        double = double is True or str(double).lower() == "true"  # Cerebras sent the text "false": that was a double click
-        element, window = self._found.get(id), self._found_window
-        if not element or not window:
-            return {"error": "Unknown id. Call find_elements first."}
-        target = {"pid": window["pid"], "window_id": window["window_id"]}
-        frame = element.get("frame") or {}
-        if not double and ("AXPress" in (element.get("actions") or []) or frame.get("w", 0) < 3):
-            # The accessibility press. Slow inside the driver (lands after about 1.5 s) but it
-            # always lands, and the driver's cursor overlay glides to the target.
-            await self._call("click", {**target, "element_token": element["element_token"]})
-            return {"ok": True}
+        entry = self._found.get(id)
+        self.begin_request()  # handles are one-use, including failed attempts
+        if not entry or time.monotonic() - entry["created"] > 30:
+            return {"error": "Expired or unknown id. Call find_elements again."}
+        element, window = entry["element"], entry["window"]
         current = next((w for w in await self._windows(pid=window["pid"]) if w["window_id"] == window["window_id"]), None)
         if not current:
             return {"error": "That window is gone. Call find_elements again."}
-        x, y = element_center_px(frame, current["bounds"], self._scale)
-        # Foreground delivery: the background pixel click was silently ignored by Chrome's tab strip.
-        args = {**target, "x": x, "y": y, "count": 2 if double else 1, "delivery_mode": "foreground"}
-        await self._call("click", args)
-        return {"ok": True}
+        if current.get("title") != window.get("title"):
+            return {"error": "The window's document changed. Find the control again before clicking."}
+        fresh = await self._elements(current)
+        # A new token is usable only when the observed control tree is otherwise unchanged.
+        # A same-label button on a different page is not the previously found target.
+        if element.get("element_token") not in {e.get("element_token") for e in fresh}:
+            signature = lambda rows: [(e.get("role"), e.get("label"), e.get("parent_index"), e.get("selected"), e.get("value")) for e in rows]
+            if signature(fresh) != signature(entry["before"]):
+                return {"error": "The controls changed since the lookup. Find the target again."}
+        element = self._same_control(element, fresh)
+        if not element:
+            return {"error": "That control changed or is ambiguous. Find it again before clicking."}
+        target = {"pid": current["pid"], "window_id": current["window_id"]}
+        activated = await self._call("bring_to_front", target)
+        if activated.get("status") != "activated":
+            return {"error": "Could not bring the target window to the front."}
+        double = double is True or str(double).lower() == "true"
+        if entry["role"] == "tab" and element.get("selected") and not double:
+            return {"ok": True, "verified": True, "verification": "tab_selected", "label": element.get("label"), "already_selected": True}
+        frame = element.get("frame") or {}
+        if not double and ("AXPress" in (element.get("actions") or []) or frame.get("w", 0) < 3):
+            await self._call("click", {**target, "element_token": element["element_token"]})
+        else:
+            x, y = element_center_px(frame, current["bounds"], self._scale)
+            await self._call("click", {**target, "x": x, "y": y, "count": 2 if double else 1, "delivery_mode": "foreground"})
+        result = {"accepted": True, "verified": False, "label": element.get("label"), "verification": "unknown"}
+        # Verify tabs using selection, not a title change. Other clicks expose observations without claiming success.
+        try:
+            after = await self._elements(current)
+            selected = self._same_control(element, after)
+            if entry["role"] == "tab":
+                result.update(verified=bool(selected and selected.get("selected")), verification="tab_selected")
+            before_labels = {e.get("label") for e in fresh if e.get("label")}
+            result["new_labels"] = [e["label"] for e in after if e.get("label") and e["label"] not in before_labels][:20]
+        except DriverError:
+            result["verification"] = "unavailable"
+        return result
+
+    async def select_tab(self, query: str, app: str | None = None) -> dict:
+        if not query.strip():
+            return {"needs_clarification": "Which existing tab should I select?"}
+        result = await self.find_elements(query, "tab", app)
+        if "error" in result:
+            return result
+        matches = result["matches"]
+        if len(matches) != 1:
+            choices = "; ".join(f"{m.get('label', '')[:80]} (tab {m['position']} in {m['window'][:60]})" for m in matches[:3])
+            return {"needs_clarification": f"I found {choices}. Which existing tab do you mean?" if matches else "I couldn't find that existing tab. Which title should I look for?",
+                    "matches": matches}
+        return await self.click_element(matches[0]["id"])
+
+    async def play_media(self, app: str | None = None) -> dict:
+        self.begin_request()
+        if failed := await self._focus(app):
+            return failed
+        window = await self._front()
+        elements = await self._elements(window)
+        # Deliberately narrow: a playlist, Play Store link or arbitrary text is not a transport control.
+        def controls(rows: list[dict], action: str) -> list[dict]:
+            labels = {action, f"{action} k", f"{action} video", f"{action} video k", f"{action} playback"}
+            return [e for e in rows if e.get("role") in ROLES["button"] and _norm(e.get("label", "")) in labels]
+        plays, pauses = controls(elements, "play"), controls(elements, "pause")
+        if len(pauses) == 1 and not plays:
+            return {"ok": True, "verified": True, "verification": "pause_control_visible", "already_playing": True}
+        if len(plays) != 1 or pauses:
+            return {"needs_clarification": "Which video should I play? I couldn't identify a single playback control."}
+        rows = compact_elements(plays, "")
+        match = self._remember(rows, elements, window, None)[0]
+        result = await self.click_element(match["id"])
+        if result.get("accepted"):
+            after = await self._elements(window)
+            result.update(verified=bool(controls(after, "pause")) and not controls(after, "play"), verification="pause_control_visible")
+        return result
 
     async def get_dock(self) -> dict:
         raw = await asyncio.to_thread(subprocess.run, ["defaults", "export", "com.apple.dock", "-"], capture_output=True)
@@ -546,6 +657,8 @@ class Desktop:
                 result: dict = {"error": f"Unknown tool {name}"}
             else:
                 async with self._lock:
+                    if name not in {"find_elements", "click_element", "get_dock", "get_desktop_context", "select_tab", "play_media"}:
+                        self.begin_request()
                     result = await getattr(self, name)(**args)
         except DriverError as err:
             result = {"error": str(err)}

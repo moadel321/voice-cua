@@ -192,6 +192,8 @@ async def handle_response_event(conn: Any, delegation_id: str, nested: dict) -> 
 async def run_call(conn: Any, delegation_id: str, item: dict, voice_gap_ms: int | None) -> None:
     assert desktop
     name = item.get("name", "")
+    if delegation_id not in live.steps:
+        desktop.begin_request()
     live.steps[delegation_id] = live.steps.get(delegation_id, 0) + 1
     if live.steps[delegation_id] > MAX_STEPS:
         result, tool_ms = {"error": f"Stopped after {MAX_STEPS} steps. Tell the user what is left."}, 0.0

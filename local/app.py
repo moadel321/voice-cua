@@ -49,10 +49,13 @@ class DryDesktop:
     def installed_names(self) -> list[str]:
         return self._names
 
+    def begin_request(self) -> None:
+        pass
+
     async def dispatch(self, name: str, arguments) -> tuple[dict, float]:
         if self._real and name in {"get_dock", "get_desktop_context"}:
             return await self._real.dispatch(name, arguments)
-        return {"ok": True}, 0.0
+        return {"accepted": True, "verified": False, "dry_run": True}, 0.0
 
 
 def synthesize(sentence: str) -> bytes:
@@ -158,6 +161,7 @@ class App:
         except Exception as err:  # a cloud hiccup must not kill the listener
             print(f"  ✗ model call failed: {err}")
             failed = f"model call failed: {err}"
+            outcome.finish("failure", "The request failed. Please try again.")
         finally:
             self.acting = False
         for step in outcome.steps:
@@ -167,16 +171,19 @@ class App:
         if outcome.cancelled:
             print("  … you kept talking, dropped what was waiting")
             failed = "you kept talking, dropped what was waiting for silence"
-        elif outcome.steps and not is_ok(outcome.answer):
+        elif outcome.reply_kind == "failure":
+            failed = outcome.answer
             print(f"  ✗ {outcome.answer}")
+        elif outcome.should_speak:
+            print(f"  · {outcome.answer}")
         elif not outcome.steps and not failed:
             print(f"  · no action ({outcome.answer or 'nothing to do'})")
-            failed = "unfinished, or not a request (the model chose wait)" if outcome.answer == "WAIT" else f"the model only answered: {outcome.answer or 'nothing'}"
+            failed = "unfinished, or not a request (the model chose wait)" if outcome.answer == "WAIT" else ""
         record = self.record(text, event, heard_at, stt_ms, outcome, first_action, failed)
         if record["voice_end_to_action_ms"] is not None:
-            print(f"  ⏱ action started {record['voice_end_to_action_ms']} ms after you stopped "
+            print(f"  ⏱ first tool started {record['voice_end_to_action_ms']} ms after you stopped "
                   f"(transcribe {record['stt_ms']} ms, model {record['llm_ms']} ms)")
-        if self.voice and not outcome.cancelled and outcome.answer != "WAIT" and not is_ok(outcome.answer):
+        if self.voice and outcome.should_speak:
             await self.say(outcome.answer)
 
     async def say(self, sentence: str) -> None:
@@ -210,6 +217,11 @@ class App:
             "stt_ms": round(stt_ms),
             "llm_ms": round(outcome.llm_ms_first),
             "voice_end_to_action_ms": round((first_action[0] - event.speech_end) * 1000) if first_action else None,
+            "voice_end_to_first_tool_ms": round((outcome.first_tool_at - event.speech_end) * 1000) if outcome.first_tool_at else None,
+            "voice_end_to_last_tool_ms": round((outcome.last_tool_at - event.speech_end) * 1000) if outcome.last_tool_at else None,
+            "voice_end_to_verified_completion_ms": round((outcome.verified_at - event.speech_end) * 1000) if outcome.verified_at else None,
+            "status": outcome.status,
+            "reply_kind": outcome.reply_kind,
             "reasoning": outcome.reasoning,
             "steps": [{"tool": s.tool, "args": s.args, "result": s.result, "safe": s.safe, "llm_ms": round(s.llm_ms), "wait_ms": round(s.wait_ms), "tool_ms": round(s.tool_ms)} for s in outcome.steps],
             "cancelled": outcome.cancelled,
@@ -223,11 +235,6 @@ class App:
         if self.runlog:
             self.runlog.add(record)
         return record
-
-
-def is_ok(answer: str) -> bool:
-    """The model answers OK when the results show that the request worked. Then there is nothing to say."""
-    return answer.strip(" .!").lower() in {"", "ok", "okay", "done"}
 
 
 def start_mute_key(app: App, loop: asyncio.AbstractEventLoop):
@@ -287,7 +294,7 @@ async def main() -> None:
             "hearing": f"Parakeet Unified, acts after {fast_ms} ms of silence, risky actions after {safe_ms} ms",
             "input": "macOS voice (--say)" if args.say else "microphone",
             "desktop": "dry run, nothing is touched" if args.dry_run else "real",
-            "voice": "off" if args.no_voice or args.say else f"Kokoro-82M {os.getenv('TTS_VOICE', 'af_heart')}, only for failures and questions",
+            "voice": "off" if args.no_voice or args.say else f"Kokoro-82M {os.getenv('TTS_VOICE', 'af_heart')}, answers, failures and questions; action acknowledgments silent",
         })
         print(f"Log of this run: {runlog.path.relative_to(ROOT)}")
         voice = None if args.no_voice or args.say else Voice()
@@ -323,7 +330,7 @@ async def main() -> None:
         timed = [r["voice_end_to_action_ms"] for r in app.results if r["voice_end_to_action_ms"] is not None]
         if timed:
             timed.sort()
-            print(f"\n{len(timed)} actions. Voice end to action start: median {timed[len(timed) // 2]} ms, "
+            print(f"\n{len(timed)} requests with tools. Voice end to first tool: median {timed[len(timed) // 2]} ms, "
                   f"fastest {timed[0]} ms, slowest {timed[-1]} ms")
 
 
